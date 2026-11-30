@@ -1,0 +1,27 @@
+{
+  "name": "office-viewer",
+  "version": "2.1.0",
+  "description": "Antigravity Sidecar plugin for previewing, reading, and editing Office documents (.docx/.doc/.xlsx/.xls/.csv/.pptx).",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/test-e2e.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.1",
+    "@modelcontextprotocol/sdk": "^1.25.0",
+    "docx": "^9.5.1",
+    "fast-xml-parser": "^5.0.8",
+    "jszip": "^3.10.1",
+    "mammoth": "^1.9.0",
+    "pdfjs-dist": "^6.5.438",
+    "xlsx": "^0.18.5",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "docx-preview": "^0.3.3",
+    "esbuild": "^0.25.0"
+  }
+}

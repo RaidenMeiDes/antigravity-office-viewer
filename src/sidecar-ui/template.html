@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Office 文档预览</title>
+    <link rel="stylesheet" href="/*__CSS_HREF__*/" />
+    <script>window.__OFFICE_PDF_ENGINE_SRC__="/*__PDF_ENGINE_SRC__*/";/*__BOOT_SCRIPT__*/</script>
+  </head>
+  <body>
+    <div id="root">
+      <header class="topbar">
+        <button id="btn-switcher" class="switcher-btn" type="button" title="点击切换项目文件 / 最近文档">
+          <span class="switcher-icon">📄</span>
+          <span id="file-badge" class="file-badge">Office 预览</span>
+          <span id="ext-pill" class="ext-pill hidden"></span>
+          <span id="watch-dot" class="watch-dot hidden" title="实时监听变更中"></span>
+          <span class="switcher-caret">▾</span>
+        </button>
+
+        <div class="topbar-right">
+          <div id="word-seg" class="segmented hidden" role="group" aria-label="Word 视图模式">
+            <button id="mode-docx" class="seg-btn active" type="button" title="极速网页排版">排版</button>
+            <button id="mode-pdf" class="seg-btn" type="button" title="本机 Word 100% 原版保真 PDF">原版</button>
+            <button id="mode-reading" class="seg-btn" type="button" title="纯净文本与表格阅读">纯文</button>
+          </div>
+
+          <div id="excel-controls" class="inline-controls hidden">
+            <span id="excel-stats" class="meta-text"></span>
+            <button id="btn-excel-more" class="btn btn-sm hidden" type="button">加载更多</button>
+          </div>
+
+          <div id="ppt-controls" class="inline-controls hidden">
+            <button id="btn-ppt-prev" class="icon-btn" type="button" title="上一页">◀</button>
+            <span id="ppt-counter" class="meta-text">1/1</span>
+            <button id="btn-ppt-next" class="icon-btn" type="button" title="下一页">▶</button>
+            <button id="btn-ppt-view" class="btn btn-sm" type="button">大纲</button>
+            <button id="btn-ppt-notes" class="btn btn-sm" type="button">备注</button>
+          </div>
+
+          <button id="btn-search-toggle" class="icon-btn hidden" type="button" title="搜索 / 筛选">🔍</button>
+          <button id="btn-refresh" class="icon-btn hidden" type="button" title="刷新当前文档">↻</button>
+          <button id="btn-open-ext" class="icon-btn hidden" type="button" title="用系统默认软件打开">↗</button>
+          <button id="btn-more" class="icon-btn" type="button" title="更多操作与缩放">⋯</button>
+        </div>
+      </header>
+
+      <!-- Slim floating search bar (toggled by 🔍) -->
+      <div id="search-bar" class="search-bar hidden">
+        <input id="doc-search-input" type="search" class="search-input" placeholder="输入关键词搜索或筛选…" />
+        <span id="search-hint" class="meta-text"></span>
+        <button id="btn-search-close" class="icon-btn" type="button" title="关闭搜索">✕</button>
+      </div>
+
+      <!-- Compact More Menu Popover -->
+      <div id="more-menu" class="more-menu hidden">
+        <div id="menu-zoom-row" class="menu-row hidden">
+          <span class="menu-label">缩放</span>
+          <div class="zoom-group">
+            <button id="btn-zoom-out" class="btn btn-sm" type="button">－</button>
+            <button id="btn-zoom-fit" class="btn btn-sm" type="button" title="自适应宽度">自适应</button>
+            <span id="zoom-label" class="zoom-label">100%</span>
+            <button id="btn-zoom-in" class="btn btn-sm" type="button">＋</button>
+          </div>
+        </div>
+        <button id="menu-browse" class="menu-item" type="button">📂 打开本地文件…</button>
+        <button id="menu-reveal" class="menu-item hidden" type="button">📁 在资源管理器中定位</button>
+        <button id="menu-watch" class="menu-item hidden" type="button">● 实时监听：开</button>
+        <button id="menu-home" class="menu-item" type="button">⌂ 返回首页 / 拖入文件</button>
+      </div>
+
+      <input id="file-input" type="file" accept=".docx,.doc,.xlsx,.xls,.csv,.pptx" class="hidden" />
+
+      <main id="stage" class="stage">
+        <div id="home-view" class="home-view">
+          <div id="dropzone" class="dropzone">
+            <div class="dropzone-icon">📄</div>
+            <div class="dropzone-title">点击左上角「文件名 ▾」一键切换项目文档，或拖入此处</div>
+            <div class="dropzone-sub">支持 Word (.docx / .doc)、Excel (.xlsx / .xls / .csv)、PowerPoint (.pptx)</div>
+            <div class="home-controls">
+              <button id="btn-home-browse" class="btn btn-primary" type="button">选择本地文件…</button>
+              <button id="btn-home-switcher" class="btn" type="button">📂 浏览项目文件</button>
+              <button id="btn-home-upload" class="btn" type="button">上传临时预览</button>
+            </div>
+            <form id="path-form" class="path-form">
+              <input id="path-input" type="text" class="path-input" placeholder="或粘贴本地文件绝对路径，回车打开…" />
+              <button type="submit" class="btn">打开</button>
+            </form>
+          </div>
+
+          <section class="home-ws-section">
+            <div class="section-header">
+              <div class="section-title">项目与最近文档</div>
+              <button id="btn-home-add-folder" class="btn btn-sm" type="button">+ 固定文件夹</button>
+            </div>
+            <div id="home-files-list" class="home-files-list"></div>
+          </section>
+        </div>
+
+        <div id="loading-view" class="state-view hidden">
+          <div class="spinner"></div>
+          <div id="loading-text">正在打开文档…</div>
+        </div>
+
+        <div id="error-view" class="state-view hidden">
+          <div class="error-box">
+            <div class="error-title">无法预览该文档</div>
+            <div id="error-msg" class="error-msg"></div>
+            <div class="error-actions">
+              <button id="btn-err-external" class="btn btn-primary hidden" type="button">用系统默认软件打开</button>
+              <button id="btn-err-home" class="btn" type="button">返回首页</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="word-view" class="word-view hidden">
+          <div id="word-docx-wrap" class="word-docx-wrap">
+            <div id="word-docx-container" class="word-docx-container"></div>
+          </div>
+          <article id="word-reading-container" class="word-reading-container hidden"></article>
+          <div id="word-pdf-wrap" class="word-pdf-wrap hidden">
+            <div id="word-pdf-loading" class="pdf-loading hidden">
+              <div class="spinner"></div>
+              <div>正在用本机 Word 生成原版 PDF（首次约 1-2 秒，之后缓存秒开）…</div>
+            </div>
+            <div id="word-pdf-pages" class="pdf-pages"></div>
+          </div>
+        </div>
+
+        <div id="excel-view" class="excel-view hidden">
+          <div id="excel-grid-wrap" class="excel-grid-wrap">
+            <table id="excel-table" class="excel-table"></table>
+          </div>
+          <div id="excel-tabs" class="excel-tabs"></div>
+        </div>
+
+        <div id="ppt-view" class="ppt-view hidden">
+          <div id="ppt-slide-mode" class="ppt-slide-mode">
+            <div class="ppt-canvas-wrap">
+              <div id="ppt-canvas" class="ppt-canvas"></div>
+            </div>
+            <div id="ppt-notes-panel" class="ppt-notes-panel hidden">
+              <div class="notes-label">演讲者备注</div>
+              <div id="ppt-notes-text" class="notes-text"></div>
+            </div>
+            <div id="ppt-thumbs" class="ppt-thumbs"></div>
+          </div>
+          <div id="ppt-outline-mode" class="ppt-outline-mode hidden"></div>
+        </div>
+      </main>
+
+      <!-- Collapsible 1-Click File Switcher Drawer -->
+      <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+      <aside id="files-drawer" class="files-drawer hidden" aria-label="切换文档">
+        <div class="drawer-header">
+          <span class="drawer-title">切换项目文档</span>
+          <div class="drawer-actions">
+            <button id="btn-drawer-browse" class="btn btn-sm" type="button">打开…</button>
+            <button id="btn-drawer-add" class="btn btn-sm" type="button">+ 文件夹</button>
+            <button id="btn-drawer-refresh" class="icon-btn" type="button" title="刷新列表">↻</button>
+            <button id="btn-drawer-close" class="icon-btn" type="button" title="关闭">✕</button>
+          </div>
+        </div>
+        <div class="drawer-search-wrap">
+          <input id="drawer-search" type="search" class="drawer-search" placeholder="搜索文件名或路径…" />
+        </div>
+        <div id="drawer-body" class="drawer-body"></div>
+      </aside>
+
+      <div id="toast" class="toast hidden"></div>
+    </div>
+    <script src="/*__JS_SRC__*/"></script>
+  </body>
+</html>

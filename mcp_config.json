@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "office": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/dist/mcp-server.mjs",
+        "--data-dir=${PLUGIN_DATA}"
+      ],
+      "tools": {
+        "office_link": {
+          "eager": true
+        },
+        "office_read": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

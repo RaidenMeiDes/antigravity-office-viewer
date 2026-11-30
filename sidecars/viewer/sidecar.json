@@ -1,0 +1,20 @@
+{
+  "command": "C:/Program Files/nodejs/node.exe",
+  "args": [
+    "../../dist/sidecar-server.mjs"
+  ],
+  "restart_policy": "always",
+  "display_name": "Office 预览",
+  "description": "在反重力右侧面板直接预览 Word (.docx/.doc)、Excel (.xlsx/.xls/.csv)、PowerPoint (.pptx) 文件，支持聊天左键直开、Word 原版保真与实时热刷新。",
+  "has_web_ui": true,
+  "ui_config": {
+    "display_name": "Office 预览",
+    "views": [
+      {
+        "title": "Office 预览",
+        "path": "/ui.html",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE"
+      }
+    ]
+  }
+}
