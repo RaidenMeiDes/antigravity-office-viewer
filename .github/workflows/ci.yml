@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build plugin
+        run: npm run build
+
+      - name: Run e2e tests (without Word COM PDF)
+        env:
+          SKIP_WORD_PDF_TEST: '1'
+        run: npm test
+
+      - name: Smoke test installer & uninstaller (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tmpHome = Join-Path $env:RUNNER_TEMP 'office-viewer-smoke'
+          powershell -NoProfile -ExecutionPolicy Bypass -File ./install.ps1 --home "$tmpHome" --skip-build --json
+          $receipt = Join-Path $tmpHome '.gemini\config\plugins\office-viewer\.office-viewer-install.json'
+          if (-not (Test-Path $receipt)) { throw 'Missing .office-viewer-install.json' }
+          powershell -NoProfile -ExecutionPolicy Bypass -File ./uninstall.ps1 --home "$tmpHome" --json
+          if (Test-Path (Join-Path $tmpHome '.gemini\config\plugins\office-viewer')) { throw 'Plugin directory still exists after uninstall' }
+
+      - name: Smoke test installer & uninstaller (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          tmp_home="$RUNNER_TEMP/office-viewer-smoke"
+          sh ./install.sh --home "$tmp_home" --skip-build --json
+          test -f "$tmp_home/.gemini/config/plugins/office-viewer/.office-viewer-install.json"
+          sh ./uninstall.sh --home "$tmp_home" --json
+          test ! -d "$tmp_home/.gemini/config/plugins/office-viewer"

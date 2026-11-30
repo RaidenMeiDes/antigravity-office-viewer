@@ -302,50 +302,54 @@ async function run() {
     assert.equal(wsRes.folders[0].files.length, 3);
 
     // Word COM PDF conversion (cold vs cache-hit vs warm-worker reuse)
-    const tPdf1 = Date.now();
-    const pdfRes1 = await fetch(
-      `${baseUrl}/api/pdf?path=${encodeURIComponent(docxPath)}`,
-      { headers },
-    );
-    const pdf1Ms = Date.now() - tPdf1;
-    assert.equal(pdfRes1.status, 200);
-    assert.equal(pdfRes1.headers.get('content-type'), 'application/pdf');
-    const pdfBuf1 = Buffer.from(await pdfRes1.arrayBuffer());
-    assert.equal(pdfBuf1.subarray(0, 5).toString('ascii'), '%PDF-');
+    if (process.env.SKIP_WORD_PDF_TEST !== '1') {
+      const tPdf1 = Date.now();
+      const pdfRes1 = await fetch(
+        `${baseUrl}/api/pdf?path=${encodeURIComponent(docxPath)}`,
+        { headers },
+      );
+      const pdf1Ms = Date.now() - tPdf1;
+      assert.equal(pdfRes1.status, 200);
+      assert.equal(pdfRes1.headers.get('content-type'), 'application/pdf');
+      const pdfBuf1 = Buffer.from(await pdfRes1.arrayBuffer());
+      assert.equal(pdfBuf1.subarray(0, 5).toString('ascii'), '%PDF-');
 
-    const pdfjsLegacy = await import('pdfjs-dist/legacy/build/pdf.mjs');
-    const pdfjsWorkerLegacy = await import('pdfjs-dist/legacy/build/pdf.worker.mjs');
-    globalThis.pdfjsWorker = pdfjsWorkerLegacy;
-    const pdfTask = pdfjsLegacy.getDocument({ data: new Uint8Array(pdfBuf1) });
-    const parsedPdf = await pdfTask.promise;
-    assert.ok(parsedPdf.numPages >= 1, 'Expected >= 1 PDF page');
-    await pdfTask.destroy();
+      const pdfjsLegacy = await import('pdfjs-dist/legacy/build/pdf.mjs');
+      const pdfjsWorkerLegacy = await import('pdfjs-dist/legacy/build/pdf.worker.mjs');
+      globalThis.pdfjsWorker = pdfjsWorkerLegacy;
+      const pdfTask = pdfjsLegacy.getDocument({ data: new Uint8Array(pdfBuf1) });
+      const parsedPdf = await pdfTask.promise;
+      assert.ok(parsedPdf.numPages >= 1, 'Expected >= 1 PDF page');
+      await pdfTask.destroy();
 
-    const tPdf2 = Date.now();
-    const pdfRes2 = await fetch(
-      `${baseUrl}/api/pdf?path=${encodeURIComponent(docxPath)}`,
-      { headers },
-    );
-    const pdf2Ms = Date.now() - tPdf2;
-    assert.equal(pdfRes2.status, 200);
-    assert.ok(pdf2Ms < 150, `Expected cache-hit PDF < 150ms, got ${pdf2Ms}ms`);
+      const tPdf2 = Date.now();
+      const pdfRes2 = await fetch(
+        `${baseUrl}/api/pdf?path=${encodeURIComponent(docxPath)}`,
+        { headers },
+      );
+      const pdf2Ms = Date.now() - tPdf2;
+      assert.equal(pdfRes2.status, 200);
+      assert.ok(pdf2Ms < 150, `Expected cache-hit PDF < 150ms, got ${pdf2Ms}ms`);
 
-    // Copy to second docx to verify warm Word worker reuse speed
-    const docxPath2 = path.join(tmpRoot, '第二份文档.docx');
-    fs.copyFileSync(docxPath, docxPath2);
-    const tPdf3 = Date.now();
-    const pdfRes3 = await fetch(
-      `${baseUrl}/api/pdf?path=${encodeURIComponent(docxPath2)}`,
-      { headers },
-    );
-    const pdf3Ms = Date.now() - tPdf3;
-    if (pdfRes3.status !== 200) {
-      throw new Error(`pdfRes3 failed (${pdfRes3.status}): ${await pdfRes3.text()}`);
+      // Copy to second docx to verify warm Word worker reuse speed
+      const docxPath2 = path.join(tmpRoot, '第二份文档.docx');
+      fs.copyFileSync(docxPath, docxPath2);
+      const tPdf3 = Date.now();
+      const pdfRes3 = await fetch(
+        `${baseUrl}/api/pdf?path=${encodeURIComponent(docxPath2)}`,
+        { headers },
+      );
+      const pdf3Ms = Date.now() - tPdf3;
+      if (pdfRes3.status !== 200) {
+        throw new Error(`pdfRes3 failed (${pdfRes3.status}): ${await pdfRes3.text()}`);
+      }
+      assert.equal(pdfRes3.status, 200);
+      const pdfBuf3 = Buffer.from(await pdfRes3.arrayBuffer());
+      assert.equal(pdfBuf3.subarray(0, 5).toString('ascii'), '%PDF-');
+      console.log(`Word PDF timings: first=${pdf1Ms}ms, cache=${pdf2Ms}ms, warmWorker=${pdf3Ms}ms`);
+    } else {
+      console.log('Skipped Word COM PDF test (SKIP_WORD_PDF_TEST=1)');
     }
-    assert.equal(pdfRes3.status, 200);
-    const pdfBuf3 = Buffer.from(await pdfRes3.arrayBuffer());
-    assert.equal(pdfBuf3.subarray(0, 5).toString('ascii'), '%PDF-');
-    console.log(`Word PDF timings: first=${pdf1Ms}ms, cache=${pdf2Ms}ms, warmWorker=${pdf3Ms}ms`);
 
     // SSE file-changed live reload test
     const sseAbort = new AbortController();

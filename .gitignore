@@ -8,3 +8,4 @@ npm-debug.log*
 Thumbs.db
 .env
 .env.*
+.office-viewer-install.json
