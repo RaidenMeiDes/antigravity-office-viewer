@@ -5,21 +5,46 @@
   <p>聊天左键直开右侧面板 · Word / Excel / PowerPoint 预览 · Word 原版保真 PDF 切换 · 项目文件夹抽屉 · 实时热刷新</p>
   <p>
     <a href="https://github.com/RaidenMeiDes/antigravity-office-viewer/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RaidenMeiDes/antigravity-office-viewer/ci.yml?label=CI" height="20" alt="CI" /></a>
+    <a href="https://github.com/RaidenMeiDes/antigravity-office-viewer/releases"><img src="https://img.shields.io/github/v/release/RaidenMeiDes/antigravity-office-viewer?color=2563eb" height="20" alt="Release" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a" height="20" alt="MIT License" /></a>
     <img src="https://img.shields.io/badge/Node.js-%3E%3D22-339933" height="20" alt="Node.js >= 22" />
     <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-475569" height="20" alt="Platform" />
   </p>
   <p><strong>简体中文</strong> | <a href="README_EN.md">English</a></p>
   <p>
+    <a href="#界面预览">界面预览</a> |
     <a href="#主要功能">主要功能</a> |
     <a href="#内置-mcp-工具">内置 MCP 工具</a> |
     <a href="#安装与卸载">安装与卸载</a> |
-    <a href="#配置与开发">配置与开发</a> |
+    <a href="#架构与开发">架构与开发</a> |
     <a href="#更新日志">更新日志</a>
   </p>
 </div>
 
 > 基于 Antigravity 官方 MCP 与 Sidecar 右侧面板协议本地运行，只读写你指定的本地文档，不修改客户端安装包，也不上传任何文件到外部服务器。
+
+---
+
+## 界面预览
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/preview-word.png" alt="Word 文档右侧面板预览" width="100%" /><br />
+      <sub><strong>Word 预览</strong>：极速前端渲染与原版保真 PDF 双引擎一键切换</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/preview-excel.png" alt="Excel 工作簿右侧面板预览" width="100%" /><br />
+      <sub><strong>Excel / CSV 预览</strong>：多工作表切换、清晰网格与分页浏览</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2">
+      <img src="docs/screenshots/preview-pptx.png" alt="PowerPoint 幻灯片右侧面板预览" width="76%" /><br />
+      <sub><strong>PowerPoint 预览</strong>：幻灯片画布、底部缩略图导航与演讲者备注</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -92,7 +117,22 @@ sh ./uninstall.sh
 
 ---
 
-## 配置与开发
+## 架构与开发
+
+```mermaid
+flowchart LR
+    CHAT["Antigravity 聊天区\nsidecar:// 专属预览链接"]
+    MCP["MCP Server\noffice_read / link / write / edit"]
+    SIDECAR["Sidecar HTTP + SSE 服务\n文件监听热刷新 · 工作区扫描"]
+    UI["右侧 Web 预览面板\ndocx-preview · SheetJS · PDF.js"]
+    COM["Windows Word COM Worker\n(可选 · 原版保真 PDF / .doc)"]
+
+    CHAT <--> MCP
+    CHAT <--> UI
+    MCP <--> SIDECAR
+    UI <--> SIDECAR
+    SIDECAR -.可选按需.-> COM
+```
 
 <details>
 <summary><strong>展开查看环境变量、数据目录、开发测试命令与目录结构</strong></summary>

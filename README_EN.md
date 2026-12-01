@@ -5,21 +5,46 @@
   <p>Left-click sidecar:// links in chat · Word / Excel / PowerPoint preview · Native Word PDF fidelity toggle · Project folder drawer · Live SSE reload</p>
   <p>
     <a href="https://github.com/RaidenMeiDes/antigravity-office-viewer/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RaidenMeiDes/antigravity-office-viewer/ci.yml?label=CI" height="20" alt="CI" /></a>
+    <a href="https://github.com/RaidenMeiDes/antigravity-office-viewer/releases"><img src="https://img.shields.io/github/v/release/RaidenMeiDes/antigravity-office-viewer?color=2563eb" height="20" alt="Release" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a" height="20" alt="MIT License" /></a>
     <img src="https://img.shields.io/badge/Node.js-%3E%3D22-339933" height="20" alt="Node.js >= 22" />
     <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-475569" height="20" alt="Platform" />
   </p>
   <p><a href="README.md">简体中文</a> | <strong>English</strong></p>
   <p>
+    <a href="#screenshots">Screenshots</a> |
     <a href="#features">Features</a> |
     <a href="#mcp-tools">MCP Tools</a> |
     <a href="#installation">Installation</a> |
-    <a href="#configuration--development">Configuration &amp; Development</a> |
+    <a href="#architecture--development">Architecture &amp; Development</a> |
     <a href="#changelog">Changelog</a>
   </p>
 </div>
 
 > Runs locally via Antigravity's official MCP and Sidecar pane APIs. Only reads and writes local documents you specify—never modifies client installation files or uploads files to external servers.
+
+---
+
+## Screenshots
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/preview-word.png" alt="Word Sidecar Preview" width="100%" /><br />
+      <sub><strong>Word Preview</strong>: Fast web layout &amp; native Word PDF fidelity toggle</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/preview-excel.png" alt="Excel Sidecar Preview" width="100%" /><br />
+      <sub><strong>Excel / CSV Preview</strong>: Multi-sheet switcher &amp; paginated table grid</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2">
+      <img src="docs/screenshots/preview-pptx.png" alt="PowerPoint Sidecar Preview" width="76%" /><br />
+      <sub><strong>PowerPoint Preview</strong>: Slide canvas, thumbnail strip &amp; speaker notes</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -92,7 +117,22 @@ Pass `--keep-data` to retain cached PDFs, recent files, and pinned folders. Unin
 
 ---
 
-## Configuration & Development
+## Architecture & Development
+
+```mermaid
+flowchart LR
+    CHAT["Antigravity Chat\nsidecar:// preview links"]
+    MCP["MCP Server\noffice_read / link / write / edit"]
+    SIDECAR["Sidecar HTTP + SSE Server\nLive reload · Workspace scanner"]
+    UI["Sidecar Web Viewer\ndocx-preview · SheetJS · PDF.js"]
+    COM["Windows Word COM Worker\n(Optional · Native PDF / .doc)"]
+
+    CHAT <--> MCP
+    CHAT <--> UI
+    MCP <--> SIDECAR
+    UI <--> SIDECAR
+    SIDECAR -.optional.-> COM
+```
 
 <details>
 <summary><strong>Expand to view environment variables, paths, dev commands, and directory layout</strong></summary>
