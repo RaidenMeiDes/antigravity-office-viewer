@@ -129,6 +129,23 @@ function runNpm(args, cwd, quiet, allowFail = false) {
   return true;
 }
 
+function pruneStaleEntries(srcDir, dstDir) {
+  if (!fs.existsSync(dstDir)) return;
+  for (const entry of fs.readdirSync(dstDir, { withFileTypes: true })) {
+    const srcPath = path.join(srcDir, entry.name);
+    const dstPath = path.join(dstDir, entry.name);
+    if (!fs.existsSync(srcPath)) {
+      try {
+        fs.rmSync(dstPath, { recursive: true, force: true });
+      } catch (err) {
+        if (err?.code !== 'EPERM' && err?.code !== 'EBUSY') throw err;
+      }
+    } else if (entry.isDirectory()) {
+      pruneStaleEntries(srcPath, dstPath);
+    }
+  }
+}
+
 function main() {
   const major = Number(process.versions.node.split('.')[0]);
   if (!Number.isFinite(major) || major < 22) {
@@ -168,13 +185,6 @@ function main() {
 
   if (!isSameDir) {
     fs.mkdirSync(targetDir, { recursive: true });
-    // Remove stale files from managed directories before copying fresh files
-    for (const sub of MANAGED_SUBDIRS) {
-      const targetSub = path.join(targetDir, sub);
-      if (fs.existsSync(targetSub)) {
-        fs.rmSync(targetSub, { recursive: true, force: true });
-      }
-    }
     fs.cpSync(sourceDir, targetDir, {
       recursive: true,
       force: true,
@@ -185,6 +195,10 @@ function main() {
         return !SKIP_COPY_NAMES.has(firstSegment);
       },
     });
+    // Prune stale files from managed directories without failing on Windows CWD locks
+    for (const sub of MANAGED_SUBDIRS) {
+      pruneStaleEntries(path.join(sourceDir, sub), path.join(targetDir, sub));
+    }
   }
 
   const depsHash = computeDepsHash(targetDir);
