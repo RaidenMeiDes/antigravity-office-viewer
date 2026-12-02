@@ -1,6 +1,11 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import * as XLSX from 'xlsx';
-import { ensureParentDir } from '../win-helpers.js';
+import {
+  assertFileSizeLimit,
+  atomicWriteFileSync,
+  ensureParentDir,
+} from '../win-helpers.js';
 
 export interface SheetMerge {
   s: { r: number; c: number };
@@ -21,8 +26,29 @@ export interface XlsxViewerPayload {
 
 const MAX_DISPLAY_COLS = 150;
 
+function decodeCsvBuffer(buf: Buffer): string {
+  // Strip UTF-8 BOM if present
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return buf.subarray(3).toString('utf-8');
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+  } catch {
+    try {
+      return new TextDecoder('gb18030').decode(buf);
+    } catch {
+      return buf.toString('utf-8');
+    }
+  }
+}
+
 function readWorkbookSafe(filePath: string): XLSX.WorkBook {
+  assertFileSizeLimit(filePath);
   const buf = fs.readFileSync(filePath);
+  if (path.extname(filePath).toLowerCase() === '.csv') {
+    const csvText = decodeCsvBuffer(buf);
+    return XLSX.read(csvText, { type: 'string', cellDates: true });
+  }
   return XLSX.read(buf, { type: 'buffer', cellDates: true, codepage: 65001 });
 }
 
@@ -38,15 +64,14 @@ function formatCellDisplay(cell: XLSX.CellObject | undefined): string {
 }
 
 /**
- * Loads a paginated window of cells and merges from an Excel/CSV workbook.
+ * Extracts a paginated window of cells and merges from an already-parsed workbook.
  */
-export function loadSheetPage(
-  filePath: string,
+export function loadSheetPageFromWorkbook(
+  wb: XLSX.WorkBook,
   sheetName?: string,
   offset = 0,
   limit = 300,
 ): XlsxViewerPayload {
-  const wb = readWorkbookSafe(filePath);
   const sheetNames = wb.SheetNames || [];
   if (sheetNames.length === 0) {
     return {
@@ -126,7 +151,21 @@ export function loadSheetPage(
 }
 
 /**
- * Extracts Markdown tables from one or all sheets of an Excel/CSV file for AI analysis.
+ * Loads a paginated window of cells and merges from an Excel/CSV workbook.
+ */
+export function loadSheetPage(
+  filePath: string,
+  sheetName?: string,
+  offset = 0,
+  limit = 300,
+): XlsxViewerPayload {
+  const wb = readWorkbookSafe(filePath);
+  return loadSheetPageFromWorkbook(wb, sheetName, offset, limit);
+}
+
+/**
+ * Extracts Markdown tables from one or all sheets of an Excel/CSV file for AI analysis,
+ * parsing the workbook once and reusing it across all target sheets.
  */
 export function readWorkbookText(
   filePath: string,
@@ -154,7 +193,7 @@ export function readWorkbookText(
   let truncated = false;
 
   for (const name of targetSheets) {
-    const page = loadSheetPage(filePath, name, 0, maxRows);
+    const page = loadSheetPageFromWorkbook(wb, name, 0, maxRows);
     parts.push(`\n## 工作表: ${name} (${page.totalRows} 行 × ${page.totalCols} 列)`);
     if (page.rows.length === 0) {
       parts.push('(空表)');
@@ -189,7 +228,8 @@ export function readWorkbookText(
 }
 
 /**
- * Creates or overwrites an .xlsx workbook from structured sheet arrays.
+ * Creates or overwrites an .xlsx workbook from structured sheet arrays,
+ * sanitizing and deduplicating sheet names within Excel's 31-character limit.
  */
 export function writeWorkbook(
   outputPath: string,
@@ -203,17 +243,28 @@ export function writeWorkbook(
   }
   const target = ensureParentDir(outputPath);
   const wb = XLSX.utils.book_new();
+  const usedNames = new Set<string>();
 
   for (let i = 0; i < sheets.length; i++) {
     const s = sheets[i];
-    const safeName = (s.name || `Sheet${i + 1}`)
+    let base = (s.name || `Sheet${i + 1}`)
       .replace(/[\\/*?:[\]]/g, '_')
+      .trim()
       .slice(0, 31);
+    if (!base) base = `Sheet${i + 1}`;
+    let safeName = base;
+    let suffix = 2;
+    while (usedNames.has(safeName.toLowerCase())) {
+      const tag = `_${suffix}`;
+      safeName = `${base.slice(0, 31 - tag.length)}${tag}`;
+      suffix++;
+    }
+    usedNames.add(safeName.toLowerCase());
     const ws = XLSX.utils.aoa_to_sheet(s.rows || []);
     XLSX.utils.book_append_sheet(wb, ws, safeName);
   }
 
   const outBuf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
-  fs.writeFileSync(target, outBuf);
+  atomicWriteFileSync(target, outBuf);
   return { path: target, sheetCount: sheets.length, bytes: outBuf.byteLength };
 }

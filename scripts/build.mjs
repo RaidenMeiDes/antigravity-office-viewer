@@ -8,6 +8,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 const distDir = path.join(rootDir, 'dist');
 const assetsDir = path.join(distDir, 'assets');
+const pkgMeta = JSON.parse(
+  fs.readFileSync(path.join(rootDir, 'package.json'), 'utf-8'),
+);
+const packageVersion = String(pkgMeta.version || '0.0.0');
 
 fs.mkdirSync(assetsDir, { recursive: true });
 
@@ -28,6 +32,9 @@ await esbuild.build({
   format: 'esm',
   target: 'node22',
   packages: 'external',
+  define: {
+    PACKAGE_VERSION: JSON.stringify(packageVersion),
+  },
   sourcemap: false,
 });
 
@@ -40,6 +47,9 @@ await esbuild.build({
   format: 'esm',
   target: 'node22',
   packages: 'external',
+  define: {
+    PACKAGE_VERSION: JSON.stringify(packageVersion),
+  },
   sourcemap: false,
 });
 

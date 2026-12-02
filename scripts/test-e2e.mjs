@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -24,6 +25,7 @@ async function createMinimalPptx(outPath) {
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
   <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="emf" ContentType="image/x-emf"/>
   <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
   <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
   <Override PartName="/ppt/notesSlides/notesSlide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"/>
@@ -62,6 +64,28 @@ async function createMinimalPptx(outPath) {
         <p:spPr><a:xfrm><a:off x="457200" y="274638"/><a:ext cx="8229600" cy="1143000"/></a:xfrm></p:spPr>
         <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr sz="2800" b="1"/><a:t>季度汇报</a:t></a:r></a:p></p:txBody>
       </p:sp>
+      <p:grpSp>
+        <p:nvGrpSpPr><p:cNvPr id="3" name="Group"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+        <p:grpSpPr><a:xfrm><a:off x="914400" y="1543050"/><a:ext cx="4572000" cy="1028700"/><a:chOff x="0" y="0"/><a:chExt cx="9144000" cy="2057400"/></a:xfrm></p:grpSpPr>
+        <p:sp>
+          <p:nvSpPr><p:cNvPr id="4" name="InlineOrder"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+          <p:spPr><a:xfrm><a:off x="4572000" y="0"/><a:ext cx="4572000" cy="1028700"/></a:xfrm></p:spPr>
+          <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>第</a:t></a:r><a:fld id="{1}" type="slidenum"><a:t>1</a:t></a:fld><a:r><a:t>节</a:t></a:r><a:br/><a:r><a:t>第二行</a:t></a:r></a:p></p:txBody>
+        </p:sp>
+      </p:grpSp>
+      <p:pic>
+        <p:nvPicPr><p:cNvPr id="5" name="EmfPic"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+        <p:blipFill><a:blip r:embed="rId2"/></p:blipFill>
+        <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm></p:spPr>
+      </p:pic>
+      <p:graphicFrame>
+        <p:nvGraphicFramePr><p:cNvPr id="6" name="Table"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>
+        <p:xfrm><a:off x="457200" y="3000000"/><a:ext cx="8000000" cy="1200000"/></p:xfrm>
+        <a:graphic><a:graphicData><a:tbl>
+          <a:tr><a:tc><a:txBody><a:p><a:r><a:t>列A|B</a:t></a:r></a:p></a:txBody></a:tc><a:tc><a:txBody><a:p><a:r><a:t>列C</a:t></a:r></a:p></a:txBody></a:tc></a:tr>
+          <a:tr><a:tc><a:txBody><a:p><a:r><a:t>仅一列</a:t></a:r></a:p></a:txBody></a:tc></a:tr>
+        </a:tbl></a:graphicData></a:graphic>
+      </p:graphicFrame>
     </p:spTree>
   </p:cSld>
 </p:sld>`,
@@ -71,8 +95,10 @@ async function createMinimalPptx(outPath) {
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/vector1.emf"/>
 </Relationships>`,
   );
+  zip.file('ppt/media/vector1.emf', Buffer.from('fake-emf-binary'));
   zip.file(
     'ppt/notesSlides/notesSlide1.xml',
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -88,6 +114,62 @@ async function createMinimalPptx(outPath) {
 </p:notes>`,
   );
   fs.writeFileSync(outPath, await zip.generateAsync({ type: 'nodebuffer' }));
+}
+
+async function injectNestedTextboxParagraph(docxPath) {
+  const zip = await JSZip.loadAsync(fs.readFileSync(docxPath));
+  const docFile = zip.file('word/document.xml');
+  const xml = await docFile.async('string');
+  const nestedXml = `<w:p><w:r><w:t>外部 2025</w:t></w:r><w:r><w:drawing><w:txbxContent><w:p><w:r><w:t>文本框 2025</w:t></w:r></w:p></w:txbxContent></w:drawing></w:r><w:r><w:t> 尾部 2025 &amp;lt;tag&amp;gt;</w:t></w:r></w:p>`;
+  zip.file('word/document.xml', xml.replace('</w:body>', `${nestedXml}</w:body>`));
+  fs.writeFileSync(docxPath, await zip.generateAsync({ type: 'nodebuffer' }));
+}
+
+function rawHttpRequest({ port, method = 'GET', reqPath = '/', headers = {}, body }) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: '127.0.0.1', port, method, path: reqPath, headers },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString('utf-8'),
+          });
+        });
+      },
+    );
+    req.on('error', reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+function stopChild(child) {
+  return new Promise((resolve) => {
+    if (!child || child.exitCode !== null) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {}
+      resolve();
+    }, 3000);
+    child.once('exit', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    try {
+      child.kill();
+    } catch {
+      clearTimeout(timer);
+      resolve();
+    }
+  });
 }
 
 function startSidecarServer(token) {
@@ -128,7 +210,7 @@ function startSidecarServer(token) {
 
 async function run() {
   const token = 'test-secret-token';
-  const client = new Client({ name: 'e2e-test', version: '2.0.0' });
+  const client = new Client({ name: 'e2e-test', version: '2.1.0' });
   const transport = new StdioClientTransport({
     command: 'node',
     args: [mcpServerPath, `--data-dir=${dataDir}`],
@@ -137,7 +219,14 @@ async function run() {
   await client.connect(transport);
   const docxPath = path.join(tmpRoot, '发酵豆乳研究进展.docx');
   const xlsxPath = path.join(tmpRoot, '实验数据.xlsx');
+  const csvPath = path.join(tmpRoot, 'bom测试.csv');
   const pptxPath = path.join(tmpRoot, '学术汇报.pptx');
+  const fakeExePath = path.join(tmpRoot, 'danger.exe');
+  fs.writeFileSync(fakeExePath, 'not-an-office-file', 'utf-8');
+  fs.writeFileSync(
+    csvPath,
+    Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('列1,列2\n数值A,100\n', 'utf-8')]),
+  );
 
   try {
     // 1. MCP tool list verification (no legacy app_* tools)
@@ -154,47 +243,100 @@ async function run() {
     }
     assert.ok(!names.has('app_load_file'), 'Legacy MCP App tool should be gone');
 
-    // 2. Write & edit & read .docx -> verify sidecar:// link returned
+    // 2. Write & edit & read .docx (including escaped \| in table, self-containing replace, XML escaping, nested <w:p> textbox, entity non-double-unescape)
     const writeRes = await client.callTool({
       name: 'office_write_docx',
       arguments: {
         path: docxPath,
         title: '研究进展定稿',
         contentMarkdown:
-          '# 1. 核心数据\n\n状态：待检验\n\n| 指标 | 数值 |\n| --- | --- |\n| 蛋白含量 | 4.2% |\n',
+          '# 1. 核心数据\n\n状态：待检验\n\n| 指标 | 数值 |\n| --- | --- |\n| 蛋白\\|含量 | 4.2% |\n',
       },
     });
     assert.ok(
       writeRes.content[0].text.includes('sidecar://office-viewer/viewer/ui.html?path='),
     );
 
+    // Inject nested <w:txbxContent><w:p> and literal &lt;tag&gt;
+    await injectNestedTextboxParagraph(docxPath);
+
+    // Edit with self-containing replacement ("2025" -> "2025-2026") & XML special chars — must NOT infinite-loop!
     const editRes = await client.callTool({
       name: 'office_edit_docx',
       arguments: {
         path: docxPath,
-        replacements: [{ find: '待检验', replace: '已验收' }],
+        replacements: [
+          { find: '待检验', replace: '已验收 <A & B>' },
+          { find: '2025', replace: '2025-2026' },
+        ],
       },
     });
-    assert.ok(editRes.content[0].text.includes('1 处替换'));
+    assert.ok(
+      editRes.content[0].text.includes('4 处替换'),
+      `Expected 4 replacements (1 body + 1 outer + 1 nested textbox + 1 tail), got: ${editRes.content[0].text}`,
+    );
+
+    // Verify nested textbox XML & outer paragraph XML are intact
+    const editedZip = await JSZip.loadAsync(fs.readFileSync(docxPath));
+    const editedXml = await editedZip.file('word/document.xml').async('string');
+    assert.ok(editedXml.includes('外部 2025-2026'));
+    assert.ok(editedXml.includes('文本框 2025-2026'));
+    assert.ok(editedXml.includes('尾部 2025-2026'));
+    assert.ok(editedXml.includes('已验收 &lt;A &amp; B&gt;'));
 
     const readRes = await client.callTool({
       name: 'office_read',
       arguments: { path: docxPath },
     });
-    assert.ok(readRes.content[0].text.includes('已验收'));
+    const readText = readRes.content[0].text;
+    assert.ok(readText.includes('已验收 <A & B>'));
+    assert.ok(readText.includes('蛋白\\|含量'));
+    // Verify decodeHtmlEntities did NOT double-unescape "&amp;lt;tag&amp;gt;" into "<tag>"
     assert.ok(
-      readRes.content[0].text.includes('sidecar://office-viewer/viewer/ui.html?path='),
+      readText.includes('&lt;tag&gt;'),
+      `Expected literal &lt;tag&gt; preserved without double-unescape, got:\n${readText}`,
+    );
+    assert.ok(
+      readText.includes('sidecar://office-viewer/viewer/ui.html?path='),
     );
 
-    // 3. Write .xlsx & create .pptx
+    // 3. Write .xlsx with duplicate >31-char sheet names & verify multi-sheet readWorkbookText + BOM CSV
+    const longPrefix = '超长工作表名称测试非常长非常长非常长非常长非常长';
     await client.callTool({
       name: 'office_write_xlsx',
       arguments: {
         path: xlsxPath,
-        sheets: [{ name: '数据表', rows: [['项目', '值'], ['样品A', 98]] }],
+        sheets: [
+          { name: '数据表', rows: [['项目', '值'], ['样品A', 98]] },
+          { name: `${longPrefix}A`, rows: [['列1'], ['值1']] },
+          { name: `${longPrefix}B`, rows: [['列1'], ['值2']] },
+        ],
       },
     });
+    const xlsxReadRes = await client.callTool({
+      name: 'office_read',
+      arguments: { path: xlsxPath },
+    });
+    assert.ok(xlsxReadRes.content[0].text.includes('工作表列表 (3)'));
+    assert.ok(xlsxReadRes.content[0].text.includes('样品A'));
+    assert.ok(xlsxReadRes.content[0].text.includes('值2'));
+
+    const csvReadRes = await client.callTool({
+      name: 'office_read',
+      arguments: { path: csvPath },
+    });
+    assert.ok(csvReadRes.content[0].text.includes('数值A'));
+
+    // 4. Create & read .pptx (verifying inline order, group transform, EMF skipped, Markdown table escaping/padding)
     await createMinimalPptx(pptxPath);
+    const pptReadRes = await client.callTool({
+      name: 'office_read',
+      arguments: { path: pptxPath },
+    });
+    const pptText = pptReadRes.content[0].text;
+    assert.ok(pptText.includes('第1节\n第二行'), `Inline order/br mismatch:\n${pptText}`);
+    assert.ok(pptText.includes('| 列A\\|B | 列C |'), `PPTX table pipe escape failed:\n${pptText}`);
+    assert.ok(pptText.includes('| 仅一列 |  |'), `PPTX ragged table padding failed:\n${pptText}`);
 
     const linkRes = await client.callTool({
       name: 'office_link',
@@ -207,7 +349,7 @@ async function run() {
     await client.close();
   }
 
-  // 4. Sidecar HTTP + PDF + SSE verification
+  // 5. Sidecar HTTP + Security + PDF + SSE verification
   const { child, port } = await startSidecarServer(token);
   const baseUrl = `http://127.0.0.1:${port}`;
   const headers = { 'X-Sidecar-Token': token };
@@ -216,17 +358,78 @@ async function run() {
     const health = await fetch(`${baseUrl}/healthz`).then((r) => r.json());
     assert.equal(health.ok, true);
 
-    // Token enforcement
-    const unauth = await fetch(
+    // Security 1: DNS rebinding Host rejection
+    const badHostRes = await rawHttpRequest({
+      port,
+      reqPath: '/healthz',
+      headers: { Host: `evil.example.com:${port}` },
+    });
+    assert.equal(badHostRes.status, 403, 'Non-loopback Host header must be rejected with 403');
+
+    // Security 2: No wildcard CORS & non-loopback Origin does not get ACAO
+    const crossOriginRes = await rawHttpRequest({
+      port,
+      reqPath: '/healthz',
+      headers: { Host: `127.0.0.1:${port}`, Origin: 'https://evil.example.com' },
+    });
+    assert.equal(
+      crossOriginRes.headers['access-control-allow-origin'],
+      undefined,
+      'Must NOT set Access-Control-Allow-Origin for non-loopback origin',
+    );
+
+    // Security 3: Token enforcement on /api/* AND /ui.html (must NOT leak token!)
+    const unauthApi = await fetch(
       `${baseUrl}/api/load?path=${encodeURIComponent(docxPath)}`,
     );
-    assert.equal(unauth.status, 401);
+    assert.equal(unauthApi.status, 401);
 
-    // Boot injection in /ui.html?path=... & cached external assets
-    const uiHtml = await fetch(
+    const unauthUi = await fetch(`${baseUrl}/ui.html`);
+    assert.equal(unauthUi.status, 401, 'Unauthenticated /ui.html must return 401 when token is set');
+    const unauthUiBody = await unauthUi.text();
+    assert.ok(!unauthUiBody.includes(token), 'Unauthenticated response must never leak server token');
+
+    // Security 4: /api/open-external rejects .exe & UNC paths
+    const badExtOpen = await fetch(`${baseUrl}/api/open-external`, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: fakeExePath, action: 'open' }),
+    });
+    assert.equal(badExtOpen.status, 400, '/api/open-external must reject .exe files');
+
+    const uncOpen = await fetch(`${baseUrl}/api/open-external`, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: '\\\\attacker\\share\\evil.docx', action: 'open' }),
+    });
+    assert.equal(uncOpen.status, 400, '/api/open-external must reject UNC paths');
+
+    // Security 5: /api/events rejects unsupported extension
+    const badSse = await fetch(
+      `${baseUrl}/api/events?path=${encodeURIComponent(fakeExePath)}&token=${token}`,
+    );
+    assert.equal(badSse.status, 400, '/api/events must reject non-Office extensions');
+
+    // Security 6: Malformed percent-encoding in /assets returns 400 (not 500)
+    const badPercentRes = await rawHttpRequest({
+      port,
+      reqPath: '/assets/cmaps/%E0%A4%A',
+      headers: { Host: `127.0.0.1:${port}` },
+    });
+    assert.equal(badPercentRes.status, 400, 'Malformed percent-encoding must return 400');
+
+    // Boot JSON injection in /ui.html?path=... & CSP header & cached external assets
+    const uiRes = await fetch(
       `${baseUrl}/ui.html?path=${encodeURIComponent(docxPath)}&token=${token}`,
-    ).then((r) => r.text());
-    assert.ok(uiHtml.includes('window.__OFFICE_BOOT__'));
+    );
+    assert.equal(uiRes.status, 200);
+    const csp = uiRes.headers.get('content-security-policy') || '';
+    assert.ok(csp.includes("script-src 'self'"), `Expected strict script-src CSP, got: ${csp}`);
+    assert.ok(!csp.includes("script-src 'self' 'unsafe-inline'"), 'script-src must not allow unsafe-inline');
+
+    const uiHtml = await uiRes.text();
+    assert.ok(uiHtml.includes('id="office-boot"'));
+    assert.ok(uiHtml.includes('type="application/json"'));
     assert.ok(uiHtml.includes('发酵豆乳研究进展.docx'));
     assert.ok(uiHtml.includes('<script src="/assets/app.js?v='));
     assert.ok(uiHtml.includes(`&token=${token}`));
@@ -276,7 +479,7 @@ async function run() {
     ).then((r) => r.json());
     assert.ok(readingRes.html.includes('已验收'));
 
-    // Load .xlsx & .pptx
+    // Load .xlsx & .pptx (verify PPTX group transform & EMF skipping)
     const loadedXlsx = await fetch(
       `${baseUrl}/api/load?path=${encodeURIComponent(xlsxPath)}`,
       { headers },
@@ -290,6 +493,18 @@ async function run() {
     ).then((r) => r.json());
     assert.equal(loadedPptx.kind, 'ppt');
     assert.equal(loadedPptx.slides[0].title, '季度汇报');
+    // EMF image must NOT be embedded as image/png
+    const images = loadedPptx.slides[0].elements.filter((el) => el.type === 'image');
+    assert.equal(images.length, 0, 'Unsupported .emf media must not be embedded as image/png');
+    // Group child x should be transformed: gx(10%) + (4572000/9144000)*gcx(50%) = 35%
+    const groupedText = loadedPptx.slides[0].elements.find(
+      (el) => el.type === 'text' && !el.isTitle,
+    );
+    assert.ok(groupedText, 'Expected grouped text element');
+    assert.ok(
+      Math.abs(groupedText.x - 35) < 0.5,
+      `Expected group-transformed x ≈ 35%, got ${groupedText.x}`,
+    );
 
     // Workspace auto-scan (async)
     const wsRes = await fetch(`${baseUrl}/api/workspace-files`, {
@@ -299,16 +514,19 @@ async function run() {
     }).then((r) => r.json());
     assert.ok(wsRes.folders.length >= 1);
     assert.equal(wsRes.folders[0].isWorkspace, true);
-    assert.equal(wsRes.folders[0].files.length, 3);
+    assert.equal(wsRes.folders[0].files.length, 4);
 
     // Word COM PDF conversion (cold vs cache-hit vs warm-worker reuse)
-    if (process.env.SKIP_WORD_PDF_TEST !== '1') {
+    if (process.env.SKIP_WORD_PDF_TEST !== '1' && process.platform === 'win32') {
       const tPdf1 = Date.now();
       const pdfRes1 = await fetch(
         `${baseUrl}/api/pdf?path=${encodeURIComponent(docxPath)}`,
         { headers },
       );
       const pdf1Ms = Date.now() - tPdf1;
+      if (pdfRes1.status !== 200) {
+        throw new Error(`pdfRes1 failed (${pdfRes1.status}): ${await pdfRes1.text()}`);
+      }
       assert.equal(pdfRes1.status, 200);
       assert.equal(pdfRes1.headers.get('content-type'), 'application/pdf');
       const pdfBuf1 = Buffer.from(await pdfRes1.arrayBuffer());
@@ -317,7 +535,10 @@ async function run() {
       const pdfjsLegacy = await import('pdfjs-dist/legacy/build/pdf.mjs');
       const pdfjsWorkerLegacy = await import('pdfjs-dist/legacy/build/pdf.worker.mjs');
       globalThis.pdfjsWorker = pdfjsWorkerLegacy;
-      const pdfTask = pdfjsLegacy.getDocument({ data: new Uint8Array(pdfBuf1) });
+      const pdfTask = pdfjsLegacy.getDocument({
+        data: new Uint8Array(pdfBuf1),
+        isEvalSupported: false,
+      });
       const parsedPdf = await pdfTask.promise;
       assert.ok(parsedPdf.numPages >= 1, 'Expected >= 1 PDF page');
       await pdfTask.destroy();
@@ -347,6 +568,16 @@ async function run() {
       const pdfBuf3 = Buffer.from(await pdfRes3.arrayBuffer());
       assert.equal(pdfBuf3.subarray(0, 5).toString('ascii'), '%PDF-');
       console.log(`Word PDF timings: first=${pdf1Ms}ms, cache=${pdf2Ms}ms, warmWorker=${pdf3Ms}ms`);
+    } else if (process.platform !== 'win32') {
+      // On macOS/Linux, /api/pdf must return a clean 500 JSON error without crashing the Sidecar
+      const nonWinPdf = await fetch(
+        `${baseUrl}/api/pdf?path=${encodeURIComponent(docxPath)}`,
+        { headers },
+      );
+      assert.equal(nonWinPdf.status, 500);
+      const healthAfter = await fetch(`${baseUrl}/healthz`).then((r) => r.json());
+      assert.equal(healthAfter.ok, true, 'Sidecar must stay alive after non-Windows /api/pdf call');
+      console.log('Verified clean non-Windows /api/pdf error without Sidecar crash');
     } else {
       console.log('Skipped Word COM PDF test (SKIP_WORD_PDF_TEST=1)');
     }
@@ -392,7 +623,7 @@ async function run() {
 
     console.log('ALL SIDECAR + MCP E2E ASSERTIONS PASSED!');
   } finally {
-    child.kill();
+    await stopChild(child);
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 }

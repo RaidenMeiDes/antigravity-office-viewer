@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import crypto from 'node:crypto';
+import { pipeline } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import mammoth from 'mammoth';
 import {
@@ -8,10 +10,14 @@ import {
   PinnedFoldersStore,
   RecentFilesStore,
   SUPPORTED_EXTENSIONS,
+  assertFileSizeLimit,
+  cleanupStaleUploads,
   convertDocToDocx,
+  isUncPath,
   openExternal,
   openFileDialog,
   openFolderDialog,
+  pruneCacheDir,
   resolveLocalPath,
   resolveSharedDataDir,
   scanOfficeFilesInFoldersAsync,
@@ -24,6 +30,17 @@ import { loadPptxForViewer } from './parsers/pptx.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIND_HOST = '127.0.0.1';
 const DEFAULT_PORT = 18392;
+const UI_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "font-src 'self' data: blob:",
+  "connect-src 'self'",
+  "worker-src 'self' blob:",
+  "object-src 'none'",
+  "base-uri 'none'",
+].join('; ');
 
 function getCliArg(prefix: string): string | undefined {
   for (const arg of process.argv.slice(2)) {
@@ -56,6 +73,59 @@ function resolveAuthToken(): string {
   ).trim();
 }
 
+function safeTokenEquals(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const bufA = Buffer.from(a, 'utf-8');
+  const bufB = Buffer.from(b, 'utf-8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function isAllowedHostHeader(
+  hostHeader: string | undefined,
+  activePort: number,
+): boolean {
+  if (!hostHeader) return false;
+  const h = hostHeader.trim().toLowerCase();
+  if (
+    h === `127.0.0.1:${activePort}` ||
+    h === `localhost:${activePort}` ||
+    h === `[::1]:${activePort}`
+  ) {
+    return true;
+  }
+  if (
+    activePort === 80 &&
+    (h === '127.0.0.1' || h === 'localhost' || h === '[::1]')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isAllowedLoopbackOrigin(
+  originHeader: string,
+  activePort: number,
+): boolean {
+  const lower = originHeader.trim().toLowerCase();
+  if (
+    lower === `http://127.0.0.1:${activePort}` ||
+    lower === `http://localhost:${activePort}` ||
+    lower === `http://[::1]:${activePort}`
+  ) {
+    return true;
+  }
+  if (
+    activePort === 80 &&
+    (lower === 'http://127.0.0.1' ||
+      lower === 'http://localhost' ||
+      lower === 'http://[::1]')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function getKindForExt(ext: string): 'word' | 'excel' | 'ppt' {
   if (ext === '.docx' || ext === '.doc') return 'word';
   if (ext === '.xlsx' || ext === '.xls' || ext === '.csv') return 'excel';
@@ -71,6 +141,7 @@ function sendJson(
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
   });
   res.end(body);
 }
@@ -141,28 +212,65 @@ function rewriteUiHtmlAssetUrls(html: string, reqToken: string): string {
   );
 }
 
+function escapeJsonForHtmlScript(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+function extractPresentedToken(
+  req: http.IncomingMessage,
+  urlObj: URL,
+): string {
+  const hdr =
+    typeof req.headers['x-sidecar-token'] === 'string'
+      ? req.headers['x-sidecar-token'].trim()
+      : '';
+  if (hdr) return hdr;
+
+  const auth =
+    typeof req.headers.authorization === 'string'
+      ? req.headers.authorization.trim()
+      : '';
+  if (auth.toLowerCase().startsWith('bearer ')) {
+    const bearer = auth.slice(7).trim();
+    if (bearer) return bearer;
+  }
+
+  return (urlObj.searchParams.get('token') || '').trim();
+}
+
 async function main(): Promise<void> {
   const port = resolvePort();
+  let listeningPort = port || DEFAULT_PORT;
   const token = resolveAuthToken();
   const dataDir = resolveSharedDataDir();
   const cacheDir = path.join(dataDir, 'doc-cache');
+  const tmpUploadsDir = path.join(dataDir, 'tmp-uploads');
   const recentStore = new RecentFilesStore(dataDir);
   const folderStore = new PinnedFoldersStore(dataDir);
   const activeStore = new ActiveFileStore(dataDir);
   const pdfWorker = new WordPdfWorker();
 
-  const cleanup = () => {
-    pdfWorker.dispose();
+  // Startup maintenance: prune stale cache & leftover temp uploads
+  pruneCacheDir(cacheDir);
+  cleanupStaleUploads(tmpUploadsDir);
+
+  let shuttingDown = false;
+  const gracefulShutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    try {
+      server.close();
+    } catch {}
+    void pdfWorker.disposeAsync(1500).finally(() => process.exit(0));
   };
-  process.on('SIGINT', () => {
-    cleanup();
-    process.exit(0);
-  });
-  process.on('SIGTERM', () => {
-    cleanup();
-    process.exit(0);
-  });
-  process.on('exit', cleanup);
+  process.on('SIGINT', gracefulShutdown);
+  process.on('SIGTERM', gracefulShutdown);
+  process.on('exit', () => pdfWorker.dispose());
 
   const bootScriptPath = fileURLToPath(import.meta.url);
   let bootMtimeMs = 0;
@@ -177,8 +285,7 @@ async function main(): Promise<void> {
       if (currentMtime !== bootMtimeMs) {
         restartScheduled = true;
         setTimeout(() => {
-          cleanup();
-          process.exit(0);
+          gracefulShutdown();
         }, 150);
       }
     } catch {}
@@ -232,12 +339,8 @@ async function main(): Promise<void> {
 
   function isAuthorized(req: http.IncomingMessage, urlObj: URL): boolean {
     if (!token) return true;
-    const hdr =
-      typeof req.headers['x-sidecar-token'] === 'string'
-        ? req.headers['x-sidecar-token'].trim()
-        : '';
-    const qry = (urlObj.searchParams.get('token') || '').trim();
-    return hdr === token || qry === token;
+    const presented = extractPresentedToken(req, urlObj);
+    return safeTokenEquals(presented, token);
   }
 
   async function loadOfficePayload(
@@ -258,13 +361,11 @@ async function main(): Promise<void> {
     if (file.ext === '.docx' || file.ext === '.doc') {
       const payload = await loadDocxForViewer(file.path, cacheDir);
       return {
+        ...payload,
         path: file.path,
         name: file.name,
-        ext: file.ext,
-        size: file.size,
         mtimeMs: file.mtimeMs,
         recent,
-        ...payload,
       };
     }
     if (file.ext === '.xlsx' || file.ext === '.xls' || file.ext === '.csv') {
@@ -292,9 +393,29 @@ async function main(): Promise<void> {
   }
 
   const server = http.createServer(async (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Sidecar-Token');
+    // DNS rebinding protection: only allow loopback Host headers
+    if (!isAllowedHostHeader(req.headers.host, listeningPort)) {
+      sendJson(res, 403, { error: 'forbidden_host' });
+      return;
+    }
+
+    // Strict loopback-only CORS (omit for same-origin requests)
+    const origin =
+      typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (origin) {
+      if (isAllowedLoopbackOrigin(origin, listeningPort)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type, X-Sidecar-Token, Authorization',
+        );
+      } else if (req.method === 'OPTIONS') {
+        sendJson(res, 403, { error: 'forbidden_origin' });
+        return;
+      }
+    }
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
@@ -304,7 +425,7 @@ async function main(): Promise<void> {
 
     const urlObj = new URL(
       req.url || '/',
-      `http://${BIND_HOST}:${port || DEFAULT_PORT}`,
+      `http://${BIND_HOST}:${listeningPort}`,
     );
     const pathname = urlObj.pathname;
 
@@ -321,6 +442,7 @@ async function main(): Promise<void> {
           'Content-Type': 'application/javascript; charset=utf-8',
           'Content-Length': String(buf.byteLength),
           'Cache-Control': 'public, max-age=86400',
+          'X-Content-Type-Options': 'nosniff',
         });
         res.end(buf);
         return;
@@ -332,6 +454,7 @@ async function main(): Promise<void> {
           'Content-Type': 'text/css; charset=utf-8',
           'Content-Length': String(buf.byteLength),
           'Cache-Control': 'public, max-age=86400',
+          'X-Content-Type-Options': 'nosniff',
         });
         res.end(buf);
         return;
@@ -343,6 +466,7 @@ async function main(): Promise<void> {
           'Content-Type': 'application/javascript; charset=utf-8',
           'Content-Length': String(buf.byteLength),
           'Cache-Control': 'public, max-age=86400',
+          'X-Content-Type-Options': 'nosniff',
         });
         res.end(buf);
         return;
@@ -353,12 +477,26 @@ async function main(): Promise<void> {
         (pathname.startsWith('/assets/cmaps/') ||
           pathname.startsWith('/assets/standard_fonts/'))
       ) {
+        let decodedPath: string;
+        try {
+          decodedPath = decodeURIComponent(pathname);
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Bad Request');
+          return;
+        }
         const subFolder = pathname.startsWith('/assets/cmaps/')
           ? 'cmaps'
           : 'standard_fonts';
-        const fileName = path.basename(decodeURIComponent(pathname));
-        const target = path.join(__dirname, 'assets', subFolder, fileName);
-        if (!fileName || !fs.existsSync(target) || !fs.statSync(target).isFile()) {
+        const fileName = path.basename(decodedPath);
+        const baseDir = path.resolve(__dirname, 'assets', subFolder);
+        const target = path.resolve(baseDir, fileName);
+        if (
+          !fileName ||
+          !target.startsWith(`${baseDir}${path.sep}`) ||
+          !fs.existsSync(target) ||
+          !fs.statSync(target).isFile()
+        ) {
           res.writeHead(404);
           res.end('Not Found');
           return;
@@ -368,20 +506,21 @@ async function main(): Promise<void> {
           'Content-Type': 'application/octet-stream',
           'Content-Length': String(buf.byteLength),
           'Cache-Control': 'public, max-age=86400',
+          'X-Content-Type-Options': 'nosniff',
         });
         res.end(buf);
         return;
       }
 
-      // Main Sidecar HTML shell
+      // Main Sidecar HTML shell (requires valid token when configured; never leaks server token)
       if (req.method === 'GET' && (pathname === '/' || pathname === '/ui.html')) {
+        if (!isAuthorized(req, urlObj)) {
+          sendJson(res, 401, { error: 'unauthorized' });
+          return;
+        }
+
         const rawHtml = readUiHtml();
-        const reqToken =
-          (urlObj.searchParams.get('token') || '').trim() ||
-          (typeof req.headers['x-sidecar-token'] === 'string'
-            ? req.headers['x-sidecar-token'].trim()
-            : '') ||
-          token;
+        const reqToken = token ? extractPresentedToken(req, urlObj) : '';
         const initialPath = (
           urlObj.searchParams.get('path') ||
           urlObj.searchParams.get('file') ||
@@ -394,24 +533,36 @@ async function main(): Promise<void> {
             ? initialSlideRaw
             : null;
 
-        const bootScript = `window.__OFFICE_BOOT__ = ${JSON.stringify({
+        const bootPayload = {
           token: reqToken,
           initialPath,
           initialSheet,
           initialSlide,
-        }).replace(/</g, '\\u003c')};`;
+        };
+        const bootJson = escapeJsonForHtmlScript(bootPayload);
 
-        const htmlWithBoot = rawHtml.includes('/*__BOOT_SCRIPT__*/')
-          ? rawHtml.replace('/*__BOOT_SCRIPT__*/', () => bootScript)
-          : rawHtml.replace(
-              '</head>',
-              () => `<script>${bootScript}</script></head>`,
-            );
+        let htmlWithBoot: string;
+        if (rawHtml.includes('/*__BOOT_JSON__*/')) {
+          htmlWithBoot = rawHtml.replace('/*__BOOT_JSON__*/', () => bootJson);
+        } else if (rawHtml.includes('/*__BOOT_SCRIPT__*/')) {
+          htmlWithBoot = rawHtml.replace(
+            '/*__BOOT_SCRIPT__*/',
+            () => `window.__OFFICE_BOOT__ = ${bootJson};`,
+          );
+        } else {
+          htmlWithBoot = rawHtml.replace(
+            '</head>',
+            () =>
+              `<script id="office-boot" type="application/json">${bootJson}</script></head>`,
+          );
+        }
         const html = rewriteUiHtmlAssetUrls(htmlWithBoot, reqToken);
 
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store',
+          'Content-Security-Policy': UI_CSP,
+          'X-Content-Type-Options': 'nosniff',
         });
         res.end(html);
         checkBootScriptUpdated();
@@ -461,7 +612,7 @@ async function main(): Promise<void> {
           pdfCached,
         });
 
-        if (kind === 'word' && !pdfCached) {
+        if (kind === 'word' && !pdfCached && process.platform === 'win32') {
           setImmediate(() => pdfWorker.prewarm(file.path, cacheDir));
         }
         return;
@@ -483,13 +634,18 @@ async function main(): Promise<void> {
           file.ext === '.doc'
             ? await convertDocToDocx(file.path, cacheDir)
             : file.path;
+        assertFileSizeLimit(effectivePath);
         const stat = await fs.promises.stat(effectivePath);
         res.writeHead(200, {
           'Content-Type': 'application/octet-stream',
           'Content-Length': String(stat.size),
           'Cache-Control': 'no-store',
         });
-        fs.createReadStream(effectivePath).pipe(res);
+        pipeline(fs.createReadStream(effectivePath), res, (err) => {
+          if (err && !res.destroyed) {
+            res.destroy();
+          }
+        });
         return;
       }
 
@@ -515,6 +671,7 @@ async function main(): Promise<void> {
           file.ext === '.doc'
             ? await convertDocToDocx(file.path, cacheDir)
             : file.path;
+        assertFileSizeLimit(effectivePath);
         const buffer = await fs.promises.readFile(effectivePath);
         const [htmlRes, rawRes] = await Promise.all([
           mammoth.convertToHtml({ buffer }),
@@ -569,7 +726,11 @@ async function main(): Promise<void> {
           'Content-Length': String(stat.size),
           'Cache-Control': 'no-store',
         });
-        fs.createReadStream(pdfPath).pipe(res);
+        pipeline(fs.createReadStream(pdfPath), res, (err) => {
+          if (err && !res.destroyed) {
+            res.destroy();
+          }
+        });
         return;
       }
 
@@ -578,6 +739,11 @@ async function main(): Promise<void> {
         const name = String(body?.name || '');
         const base64 = String(body?.base64 || '');
         const sheet = body?.sheet ? String(body.sheet) : undefined;
+        const offset = Math.max(0, Number(body?.offset || 0) || 0);
+        const limit = Math.min(
+          1000,
+          Math.max(1, Number(body?.limit || 300) || 300),
+        );
         if (!name || !base64) {
           sendJson(res, 400, { error: '缺少文件名或文件内容' });
           return;
@@ -587,19 +753,18 @@ async function main(): Promise<void> {
           sendJson(res, 400, { error: `不支持拖入格式: ${ext}` });
           return;
         }
-        const tmpDir = path.join(dataDir, 'tmp-uploads');
-        fs.mkdirSync(tmpDir, { recursive: true });
+        fs.mkdirSync(tmpUploadsDir, { recursive: true });
         const tmpFile = path.join(
-          tmpDir,
-          `${Date.now()}-${path.basename(name).replace(/[^\w.\-\u4e00-\u9fa5]/g, '_')}`,
+          tmpUploadsDir,
+          `${Date.now()}-${crypto.randomBytes(6).toString('hex')}-${path.basename(name).replace(/[^\w.\-\u4e00-\u9fa5]/g, '_')}`,
         );
         fs.writeFileSync(tmpFile, Buffer.from(base64, 'base64'));
         try {
           if (ext === '.docx' || ext === '.doc') {
             const payload = await loadDocxForViewer(tmpFile, cacheDir);
-            sendJson(res, 200, { path: null, name, ext, ...payload });
+            sendJson(res, 200, { ...payload, path: null, name, ext });
           } else if (ext === '.xlsx' || ext === '.xls' || ext === '.csv') {
-            const payload = loadSheetPage(tmpFile, sheet, 0, 300);
+            const payload = loadSheetPage(tmpFile, sheet, offset, limit);
             sendJson(res, 200, { path: null, name, ext, ...payload });
           } else {
             const payload = await loadPptxForViewer(tmpFile);
@@ -699,7 +864,26 @@ async function main(): Promise<void> {
 
       if (req.method === 'POST' && pathname === '/api/open-external') {
         const body = await readJsonBody(req);
-        const file = resolveLocalPath(String(body?.path || ''));
+        const rawPath = String(body?.path || '').trim();
+        if (!rawPath) {
+          sendJson(res, 400, { error: '缺少 path 参数' });
+          return;
+        }
+        if (isUncPath(rawPath)) {
+          sendJson(res, 400, { error: '出于安全原因，禁止外部打开网络共享 (UNC) 路径' });
+          return;
+        }
+        const file = resolveLocalPath(rawPath);
+        if (isUncPath(file.path)) {
+          sendJson(res, 400, { error: '出于安全原因，禁止外部打开网络共享 (UNC) 路径' });
+          return;
+        }
+        if (!SUPPORTED_EXTENSIONS.has(file.ext)) {
+          sendJson(res, 400, {
+            error: `禁止外部打开非 Office 文件格式: ${file.ext || '(无扩展名)'}`,
+          });
+          return;
+        }
         const action = body?.action === 'reveal' ? 'reveal' : 'open';
         openExternal(file.path, action);
         sendJson(res, 200, { ok: true });
@@ -709,12 +893,44 @@ async function main(): Promise<void> {
       // SSE real-time file-change & active-file watcher
       if (req.method === 'GET' && pathname === '/api/events') {
         const targetParam = (urlObj.searchParams.get('path') || '').trim();
+        let resolvedTarget: string | null = null;
+        let lastMtime = 0;
+        let lastSize = 0;
+
+        if (targetParam) {
+          try {
+            const info = resolveLocalPath(targetParam);
+            if (!SUPPORTED_EXTENSIONS.has(info.ext)) {
+              sendJson(res, 400, { error: `不支持监听该文件格式: ${info.ext}` });
+              return;
+            }
+            resolvedTarget = info.path;
+            lastMtime = info.mtimeMs;
+            lastSize = info.size;
+          } catch {
+            let cleaned = targetParam;
+            if (
+              (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+              (cleaned.startsWith("'") && cleaned.endsWith("'"))
+            ) {
+              cleaned = cleaned.slice(1, -1).trim();
+            }
+            const ext = path.extname(cleaned).toLowerCase();
+            if (!SUPPORTED_EXTENSIONS.has(ext)) {
+              sendJson(res, 400, {
+                error: `不支持监听该文件格式: ${ext || '(无扩展名)'}`,
+              });
+              return;
+            }
+            resolvedTarget = path.resolve(cleaned);
+          }
+        }
+
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
           Connection: 'keep-alive',
         });
-        res.write('event: ready\ndata: {"ok":true}\n\n');
 
         let closed = false;
         const watchers: fs.FSWatcher[] = [];
@@ -722,19 +938,40 @@ async function main(): Promise<void> {
         let pollTimer: NodeJS.Timeout | null = null;
         let keepaliveTimer: NodeJS.Timeout | null = null;
 
-        if (targetParam) {
-          let resolvedTarget: string | null = null;
-          let lastMtime = 0;
-          let lastSize = 0;
-          try {
-            const info = resolveLocalPath(targetParam);
-            resolvedTarget = info.path;
-            lastMtime = info.mtimeMs;
-            lastSize = info.size;
-          } catch {
-            resolvedTarget = path.resolve(targetParam);
+        const cleanupSse = () => {
+          if (closed) return;
+          closed = true;
+          if (debounceTimer) clearTimeout(debounceTimer);
+          if (pollTimer) clearInterval(pollTimer);
+          if (keepaliveTimer) clearInterval(keepaliveTimer);
+          for (const w of watchers) {
+            try {
+              w.close();
+            } catch {}
           }
+        };
 
+        const safeWrite = (chunk: string): boolean => {
+          if (closed || res.writableEnded || res.destroyed) {
+            cleanupSse();
+            return false;
+          }
+          try {
+            res.write(chunk);
+            return true;
+          } catch {
+            cleanupSse();
+            return false;
+          }
+        };
+
+        res.on('error', cleanupSse);
+        res.on('close', cleanupSse);
+        req.on('close', cleanupSse);
+
+        safeWrite('event: ready\ndata: {"ok":true}\n\n');
+
+        if (resolvedTarget) {
           const targetDir = path.dirname(resolvedTarget);
           const targetBaseLower = path.basename(resolvedTarget).toLowerCase();
 
@@ -745,7 +982,7 @@ async function main(): Promise<void> {
               if (st.mtimeMs !== lastMtime || st.size !== lastSize) {
                 lastMtime = st.mtimeMs;
                 lastSize = st.size;
-                res.write(
+                safeWrite(
                   `event: file-changed\ndata: ${JSON.stringify({
                     path: resolvedTarget,
                     mtimeMs: st.mtimeMs,
@@ -793,7 +1030,7 @@ async function main(): Promise<void> {
                 lastActiveMtime = st.mtimeMs;
                 const active = activeStore.get();
                 if (active) {
-                  res.write(
+                  safeWrite(
                     `event: active-changed\ndata: ${JSON.stringify(active)}\n\n`,
                   );
                 }
@@ -815,20 +1052,8 @@ async function main(): Promise<void> {
         }
 
         keepaliveTimer = setInterval(() => {
-          if (!closed) res.write(': ping\n\n');
+          safeWrite(': ping\n\n');
         }, 20000);
-
-        req.on('close', () => {
-          closed = true;
-          if (debounceTimer) clearTimeout(debounceTimer);
-          if (pollTimer) clearInterval(pollTimer);
-          if (keepaliveTimer) clearInterval(keepaliveTimer);
-          for (const w of watchers) {
-            try {
-              w.close();
-            } catch {}
-          }
-        });
         return;
       }
 
@@ -843,6 +1068,7 @@ async function main(): Promise<void> {
   server.listen(port, BIND_HOST, () => {
     const addr = server.address();
     const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+    listeningPort = actualPort;
     console.log(
       `[office-viewer-sidecar] listening on http://${BIND_HOST}:${actualPort} (dataDir=${dataDir})`,
     );

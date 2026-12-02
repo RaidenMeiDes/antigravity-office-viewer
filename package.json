@@ -6,11 +6,11 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "typecheck": "tsc --noEmit",
     "build": "node scripts/build.mjs",
     "test": "node scripts/test-e2e.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/ext-apps": "^1.0.1",
     "@modelcontextprotocol/sdk": "^1.25.0",
     "docx": "^9.5.1",
     "fast-xml-parser": "^5.0.8",
@@ -21,7 +21,9 @@
     "zod": "^3.24.2"
   },
   "devDependencies": {
+    "@types/node": "^22.0.0",
     "docx-preview": "^0.3.3",
-    "esbuild": "^0.25.0"
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.2"
   }
 }

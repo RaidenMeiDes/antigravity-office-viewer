@@ -15,7 +15,12 @@ import {
   TextRun,
   WidthType,
 } from 'docx';
-import { convertDocToDocx, ensureParentDir } from '../win-helpers.js';
+import {
+  assertFileSizeLimit,
+  atomicWriteFileSync,
+  convertDocToDocx,
+  ensureParentDir,
+} from '../win-helpers.js';
 
 const MAX_INLINE_DOCX_BYTES = 20 * 1024 * 1024;
 
@@ -47,6 +52,7 @@ export async function loadDocxForViewer(
     convertedFromDoc = true;
   }
 
+  assertFileSizeLimit(effectivePath);
   const buffer = fs.readFileSync(effectivePath);
   const tooLargeForHighFidelity = buffer.byteLength > MAX_INLINE_DOCX_BYTES;
   const base64 = tooLargeForHighFidelity ? null : buffer.toString('base64');
@@ -85,6 +91,7 @@ export async function readDocxText(
   const ext = path.extname(filePath).toLowerCase();
   const effectivePath =
     ext === '.doc' ? await convertDocToDocx(filePath, cacheDir) : filePath;
+  assertFileSizeLimit(effectivePath);
   const buffer = fs.readFileSync(effectivePath);
 
   const htmlRes = await mammoth.convertToHtml({ buffer });
@@ -105,18 +112,18 @@ export async function readDocxText(
   return { text: md, truncated: false, totalChars };
 }
 
-function decodeHtmlEntities(input: string): string {
+export function decodeHtmlEntities(input: string): string {
   return input
     .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'");
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&');
 }
 
-function stripTags(html: string): string {
-  return decodeHtmlEntities(html.replace(/<[^>]+>/g, '')).trim();
+function stripTagsOnly(html: string): string {
+  return html.replace(/<[^>]+>/g, '').trim();
 }
 
 /**
@@ -133,7 +140,7 @@ function htmlToMarkdown(html: string): string {
       const cells: string[] = [];
       const cellMatches = tr.match(/<(?:th|td)[\s\S]*?<\/(?:th|td)>/gi) || [];
       for (const cell of cellMatches) {
-        const text = stripTags(cell.replace(/<br\s*\/?>/gi, ' '))
+        const text = stripTagsOnly(cell.replace(/<br\s*\/?>/gi, ' '))
           .replace(/\|/g, '\\|')
           .replace(/\s+/g, ' ');
         cells.push(text);
@@ -157,7 +164,7 @@ function htmlToMarkdown(html: string): string {
   for (let level = 1; level <= 6; level++) {
     const re = new RegExp(`<h${level}[^>]*>([\\s\\S]*?)<\\/h${level}>`, 'gi');
     const prefix = '#'.repeat(level);
-    out = out.replace(re, (_m, inner) => `\n\n${prefix} ${stripTags(inner)}\n\n`);
+    out = out.replace(re, (_m, inner) => `\n\n${prefix} ${stripTagsOnly(inner)}\n\n`);
   }
 
   // Inline emphasis
@@ -167,17 +174,17 @@ function htmlToMarkdown(html: string): string {
 
   // List items
   out = out.replace(/<li[^>]*>([\s\S]*?)<\/li>/gi, (_m, inner) => {
-    return `\n- ${stripTags(inner)}`;
+    return `\n- ${stripTagsOnly(inner)}`;
   });
   out = out.replace(/<\/?(?:ul|ol)[^>]*>/gi, '\n');
 
   // Paragraphs
   out = out.replace(/<p[^>]*>([\s\S]*?)<\/p>/gi, (_m, inner) => {
-    const text = stripTags(inner);
+    const text = stripTagsOnly(inner);
     return text ? `\n\n${text}\n\n` : '\n';
   });
 
-  // Strip remaining tags & collapse excessive newlines
+  // Strip remaining tags first, then decode HTML entities exactly once
   out = decodeHtmlEntities(out.replace(/<[^>]+>/g, ''))
     .replace(/\n{3,}/g, '\n\n')
     .trim();
@@ -227,8 +234,22 @@ function isMarkdownTableSeparator(line: string): boolean {
 }
 
 function parseTableRow(line: string): string[] {
-  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
-  return trimmed.split('|').map((cell) => cell.trim());
+  const trimmed = line.trim().replace(/^\|/, '').replace(/(?<!\\)\|$/, '');
+  const cells: string[] = [];
+  let cur = '';
+  for (let i = 0; i < trimmed.length; i++) {
+    if (trimmed[i] === '\\' && trimmed[i + 1] === '|') {
+      cur += '|';
+      i++;
+    } else if (trimmed[i] === '|') {
+      cells.push(cur.trim());
+      cur = '';
+    } else {
+      cur += trimmed[i];
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
 }
 
 /**
@@ -408,7 +429,7 @@ export async function writeDocxFromMarkdown(
   });
 
   const buffer = await Packer.toBuffer(doc);
-  fs.writeFileSync(target, buffer);
+  atomicWriteFileSync(target, buffer);
   return { path: target, bytes: buffer.byteLength };
 }
 
@@ -426,6 +447,236 @@ function unescapeXml(str: string): string {
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'")
     .replace(/&amp;/g, '&');
+}
+
+function isTagNameBoundary(ch: string | undefined): boolean {
+  return (
+    ch === '>' ||
+    ch === '/' ||
+    ch === ' ' ||
+    ch === '\t' ||
+    ch === '\r' ||
+    ch === '\n'
+  );
+}
+
+function findTagEnd(xml: string, startIdx: number): number {
+  let quote: string | null = null;
+  for (let i = startIdx; i < xml.length; i++) {
+    const ch = xml[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '>') {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Nesting-aware <w:p> scanner. Recursively processes nested paragraphs (such as those inside
+ * <w:txbxContent> textboxes) independently before running the transform on the outer paragraph,
+ * ensuring nested paragraphs are never truncated or concatenated into outer paragraph text.
+ */
+function transformParagraphsInXml(
+  xml: string,
+  transform: (paragraphXml: string) => string,
+): string {
+  let out = '';
+  let cursor = 0;
+
+  while (cursor < xml.length) {
+    const openStart = xml.indexOf('<w:p', cursor);
+    if (openStart === -1) {
+      out += xml.slice(cursor);
+      break;
+    }
+
+    if (!isTagNameBoundary(xml[openStart + 4])) {
+      out += xml.slice(cursor, openStart + 4);
+      cursor = openStart + 4;
+      continue;
+    }
+
+    const openEnd = findTagEnd(xml, openStart + 4);
+    if (openEnd === -1) {
+      out += xml.slice(cursor);
+      break;
+    }
+
+    // Self-closing <w:p/> or <w:p .../>
+    if (xml[openEnd - 1] === '/') {
+      out += xml.slice(cursor, openEnd + 1);
+      cursor = openEnd + 1;
+      continue;
+    }
+
+    // Find matching </w:p> at depth 0
+    let depth = 1;
+    let scan = openEnd + 1;
+    let closeStart = -1;
+    let closeEnd = -1;
+
+    while (scan < xml.length && depth > 0) {
+      const nextOpen = xml.indexOf('<w:p', scan);
+      const nextClose = xml.indexOf('</w:p', scan);
+
+      if (nextClose === -1) break;
+
+      if (nextOpen !== -1 && nextOpen < nextClose) {
+        if (isTagNameBoundary(xml[nextOpen + 4])) {
+          const nestedEnd = findTagEnd(xml, nextOpen + 4);
+          if (nestedEnd === -1) break;
+          if (xml[nestedEnd - 1] !== '/') {
+            depth++;
+          }
+          scan = nestedEnd + 1;
+        } else {
+          scan = nextOpen + 4;
+        }
+      } else {
+        const afterClose = xml[nextClose + 5];
+        if (
+          afterClose === '>' ||
+          afterClose === ' ' ||
+          afterClose === '\t' ||
+          afterClose === '\r' ||
+          afterClose === '\n'
+        ) {
+          const endIdx = xml.indexOf('>', nextClose + 5);
+          if (endIdx === -1) break;
+          depth--;
+          if (depth === 0) {
+            closeStart = nextClose;
+            closeEnd = endIdx;
+          }
+          scan = endIdx + 1;
+        } else {
+          scan = nextClose + 5;
+        }
+      }
+    }
+
+    if (closeStart === -1 || closeEnd === -1) {
+      out += xml.slice(cursor);
+      break;
+    }
+
+    out += xml.slice(cursor, openStart);
+
+    const openTag = xml.slice(openStart, openEnd + 1);
+    const inner = xml.slice(openEnd + 1, closeStart);
+    const closeTag = xml.slice(closeStart, closeEnd + 1);
+
+    if (inner.includes('<w:p')) {
+      const nestedBlocks: string[] = [];
+      const placeholderInner = replaceTopLevelNestedParagraphs(
+        inner,
+        transform,
+        nestedBlocks,
+      );
+      let transformedOuter = transform(`${openTag}${placeholderInner}${closeTag}`);
+      for (let i = 0; i < nestedBlocks.length; i++) {
+        transformedOuter = transformedOuter.replace(
+          `\uE000OV_NP_${i}\uE001`,
+          () => nestedBlocks[i],
+        );
+      }
+      out += transformedOuter;
+    } else {
+      out += transform(`${openTag}${inner}${closeTag}`);
+    }
+
+    cursor = closeEnd + 1;
+  }
+
+  return out;
+}
+
+function replaceTopLevelNestedParagraphs(
+  fragment: string,
+  transform: (paragraphXml: string) => string,
+  store: string[],
+): string {
+  let out = '';
+  let cursor = 0;
+
+  while (cursor < fragment.length) {
+    const openStart = fragment.indexOf('<w:p', cursor);
+    if (openStart === -1) {
+      out += fragment.slice(cursor);
+      break;
+    }
+    if (!isTagNameBoundary(fragment[openStart + 4])) {
+      out += fragment.slice(cursor, openStart + 4);
+      cursor = openStart + 4;
+      continue;
+    }
+    const openEnd = findTagEnd(fragment, openStart + 4);
+    if (openEnd === -1) {
+      out += fragment.slice(cursor);
+      break;
+    }
+    if (fragment[openEnd - 1] === '/') {
+      out += fragment.slice(cursor, openEnd + 1);
+      cursor = openEnd + 1;
+      continue;
+    }
+
+    let depth = 1;
+    let scan = openEnd + 1;
+    let closeEnd = -1;
+    while (scan < fragment.length && depth > 0) {
+      const nextOpen = fragment.indexOf('<w:p', scan);
+      const nextClose = fragment.indexOf('</w:p', scan);
+      if (nextClose === -1) break;
+
+      if (nextOpen !== -1 && nextOpen < nextClose) {
+        if (isTagNameBoundary(fragment[nextOpen + 4])) {
+          const nestedEnd = findTagEnd(fragment, nextOpen + 4);
+          if (nestedEnd === -1) break;
+          if (fragment[nestedEnd - 1] !== '/') depth++;
+          scan = nestedEnd + 1;
+        } else {
+          scan = nextOpen + 4;
+        }
+      } else {
+        const afterClose = fragment[nextClose + 5];
+        if (
+          afterClose === '>' ||
+          afterClose === ' ' ||
+          afterClose === '\t' ||
+          afterClose === '\r' ||
+          afterClose === '\n'
+        ) {
+          const endIdx = fragment.indexOf('>', nextClose + 5);
+          if (endIdx === -1) break;
+          depth--;
+          if (depth === 0) closeEnd = endIdx;
+          scan = endIdx + 1;
+        } else {
+          scan = nextClose + 5;
+        }
+      }
+    }
+
+    if (closeEnd === -1) {
+      out += fragment.slice(cursor);
+      break;
+    }
+
+    out += fragment.slice(cursor, openStart);
+    const nestedRaw = fragment.slice(openStart, closeEnd + 1);
+    const processed = transformParagraphsInXml(nestedRaw, transform);
+    const idx = store.length;
+    store.push(processed);
+    out += `\uE000OV_NP_${idx}\uE001`;
+    cursor = closeEnd + 1;
+  }
+
+  return out;
 }
 
 /**
@@ -450,8 +701,9 @@ function replaceInParagraphXml(
 
   let currentXml = paragraphXml;
   let totalCount = 0;
+  let searchFrom = 0;
 
-  // Iterate until no more occurrences remain in this paragraph
+  // Iterate forward so replacements containing `find` never cause an infinite loop
   while (true) {
     const segments: Segment[] = [];
     let concat = '';
@@ -472,8 +724,9 @@ function replaceInParagraphXml(
       });
     }
 
-    const matchIdx = concat.indexOf(find);
-    if (matchIdx === -1 || segments.length === 0) break;
+    if (segments.length === 0 || searchFrom > concat.length) break;
+    const matchIdx = concat.indexOf(find, searchFrom);
+    if (matchIdx === -1) break;
 
     const matchEnd = matchIdx + find.length;
     totalCount++;
@@ -506,6 +759,7 @@ function replaceInParagraphXml(
     }
     newXml += currentXml.slice(cursor);
     currentXml = newXml;
+    searchFrom = matchIdx + replace.length;
   }
 
   return { xml: currentXml, count: totalCount };
@@ -513,7 +767,7 @@ function replaceInParagraphXml(
 
 /**
  * Edits an existing .docx file by performing exact find-and-replace across document body,
- * headers, and footers while preserving formatting.
+ * headers, and footers while preserving formatting and safely handling nested textboxes.
  */
 export async function editDocxReplacements(
   filePath: string,
@@ -529,6 +783,7 @@ export async function editDocxReplacements(
     throw new Error('replacements 至少需要包含一条非空的 find 规则');
   }
 
+  assertFileSizeLimit(filePath);
   const buffer = fs.readFileSync(filePath);
   const zip = await JSZip.loadAsync(buffer);
   const targetXmlPaths = Object.keys(zip.files).filter((name) =>
@@ -544,7 +799,7 @@ export async function editDocxReplacements(
     let xml = await file.async('string');
     let changed = false;
 
-    xml = xml.replace(/<w:p\b[\s\S]*?<\/w:p>/g, (pXml) => {
+    xml = transformParagraphsInXml(xml, (pXml) => {
       let updated = pXml;
       for (const rule of validRules) {
         const res = replaceInParagraphXml(updated, rule.find, rule.replace);
@@ -564,7 +819,7 @@ export async function editDocxReplacements(
 
   const outBuf = await zip.generateAsync({ type: 'nodebuffer' });
   const destination = outputPath ? ensureParentDir(outputPath) : filePath;
-  fs.writeFileSync(destination, outBuf);
+  atomicWriteFileSync(destination, outBuf);
 
   const details = validRules.map((r) => ({
     find: r.find,

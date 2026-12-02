@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import JSZip from 'jszip';
 import { XMLParser } from 'fast-xml-parser';
+import { assertFileSizeLimit } from '../win-helpers.js';
 
 export interface PptxRun {
   text: string;
@@ -55,9 +56,34 @@ export interface PptxViewerPayload {
   slides: PptxSlide[];
 }
 
+interface CoordTransform {
+  offsetX: number;
+  offsetY: number;
+  scaleX: number;
+  scaleY: number;
+}
+
+interface ImageBudget {
+  usedBytes: number;
+}
+
+type OrderedNode = Record<string, any>;
+
 const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
+const MAX_TOTAL_IMAGE_BYTES = 25 * 1024 * 1024;
 const DEFAULT_CX = 9144000;
 const DEFAULT_CY = 5143500;
+
+const SUPPORTED_IMAGE_MIMES: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  svg: 'image/svg+xml',
+  bmp: 'image/bmp',
+  avif: 'image/avif',
+};
 
 const xmlParser = new XMLParser({
   ignoreAttributes: false,
@@ -66,9 +92,64 @@ const xmlParser = new XMLParser({
   parseTagValue: false,
 });
 
+const orderedXmlParser = new XMLParser({
+  ignoreAttributes: false,
+  attributeNamePrefix: '@_',
+  trimValues: false,
+  parseTagValue: false,
+  preserveOrder: true,
+});
+
 function asArray<T>(val: T | T[] | undefined | null): T[] {
   if (val === undefined || val === null) return [];
   return Array.isArray(val) ? val : [val];
+}
+
+function getTagName(node: OrderedNode): string | null {
+  for (const key of Object.keys(node)) {
+    if (key !== ':@' && key !== '#text') return key;
+  }
+  return null;
+}
+
+function getChildren(node: OrderedNode | undefined): OrderedNode[] {
+  if (!node) return [];
+  const tag = getTagName(node);
+  if (!tag) return [];
+  return Array.isArray(node[tag]) ? node[tag] : [];
+}
+
+function getAttrs(node: OrderedNode | undefined): Record<string, string> {
+  return (node?.[':@'] as Record<string, string>) || {};
+}
+
+function findChild(
+  nodes: OrderedNode[] | undefined,
+  tagName: string,
+): OrderedNode | undefined {
+  if (!nodes) return undefined;
+  return nodes.find((n) => Object.prototype.hasOwnProperty.call(n, tagName));
+}
+
+function findChildren(
+  nodes: OrderedNode[] | undefined,
+  tagName: string,
+): OrderedNode[] {
+  if (!nodes) return [];
+  return nodes.filter((n) => Object.prototype.hasOwnProperty.call(n, tagName));
+}
+
+function extractOrderedTextContent(node: OrderedNode | undefined): string {
+  if (!node) return '';
+  let out = '';
+  for (const child of getChildren(node)) {
+    if (typeof child['#text'] === 'string') {
+      out += child['#text'];
+    } else if (typeof child['#text'] === 'number') {
+      out += String(child['#text']);
+    }
+  }
+  return out;
 }
 
 function resolveZipTarget(baseFile: string, target: string): string {
@@ -103,61 +184,262 @@ async function readRelsMap(
   return map;
 }
 
-function extractTextFromParagraphNode(pNode: any): {
+function extractRunProps(rPrNode: OrderedNode | undefined): {
+  bold: boolean;
+  fontSizePt?: number;
+  color?: string;
+} {
+  const attrs = getAttrs(rPrNode);
+  const bold = attrs['@_b'] === '1' || attrs['@_b'] === 'true';
+  const szRaw = attrs['@_sz'];
+  const fontSizePt = szRaw ? Number(szRaw) / 100 : undefined;
+  const solidFill = findChild(getChildren(rPrNode), 'a:solidFill');
+  const srgb = findChild(getChildren(solidFill), 'a:srgbClr');
+  const srgbVal = getAttrs(srgb)['@_val'];
+  return {
+    bold,
+    fontSizePt: Number.isFinite(fontSizePt) ? fontSizePt : undefined,
+    color: srgbVal ? `#${srgbVal}` : undefined,
+  };
+}
+
+function extractOrderedParagraph(pNode: OrderedNode): {
   runs: PptxRun[];
   align?: string;
 } {
   const runs: PptxRun[] = [];
-  const align = pNode?.['a:pPr']?.['@_algn'];
+  const children = getChildren(pNode);
+  const pPr = findChild(children, 'a:pPr');
+  const align = getAttrs(pPr)['@_algn'];
 
-  for (const r of asArray(pNode?.['a:r'])) {
-    const rawT = r?.['a:t'];
-    const text =
-      typeof rawT === 'string'
-        ? rawT
-        : typeof rawT?.['#text'] === 'string'
-          ? rawT['#text']
-          : '';
-    if (!text) continue;
-    const rPr = r?.['a:rPr'];
-    const bold = rPr?.['@_b'] === '1' || rPr?.['@_b'] === 'true';
-    const szRaw = rPr?.['@_sz'];
-    const fontSizePt = szRaw ? Number(szRaw) / 100 : undefined;
-    const srgb = rPr?.['a:solidFill']?.['a:srgbClr']?.['@_val'];
-    runs.push({
-      text,
-      bold,
-      fontSizePt,
-      color: srgb ? `#${srgb}` : undefined,
-    });
-  }
-
-  for (const f of asArray(pNode?.['a:fld'])) {
-    const rawT = f?.['a:t'];
-    const text = typeof rawT === 'string' ? rawT : rawT?.['#text'] || '';
-    if (text) runs.push({ text });
+  for (const child of children) {
+    if (Object.prototype.hasOwnProperty.call(child, 'a:r')) {
+      const rChildren = getChildren(child);
+      const tNode = findChild(rChildren, 'a:t');
+      const text = extractOrderedTextContent(tNode);
+      if (!text) continue;
+      const rPr = findChild(rChildren, 'a:rPr');
+      const props = extractRunProps(rPr);
+      runs.push({
+        text,
+        bold: props.bold,
+        fontSizePt: props.fontSizePt,
+        color: props.color,
+      });
+    } else if (Object.prototype.hasOwnProperty.call(child, 'a:fld')) {
+      const fChildren = getChildren(child);
+      const tNode = findChild(fChildren, 'a:t');
+      const text = extractOrderedTextContent(tNode);
+      if (!text) continue;
+      const rPr = findChild(fChildren, 'a:rPr');
+      const props = extractRunProps(rPr);
+      runs.push({
+        text,
+        bold: props.bold,
+        fontSizePt: props.fontSizePt,
+        color: props.color,
+      });
+    } else if (Object.prototype.hasOwnProperty.call(child, 'a:br')) {
+      runs.push({ text: '\n' });
+    }
   }
 
   return { runs, align };
 }
 
+function collectOrderedText(node: OrderedNode | undefined): string {
+  if (!node) return '';
+  let out = '';
+  for (const child of getChildren(node)) {
+    const tag = getTagName(child);
+    if (!tag) continue;
+    if (tag === 'a:t') {
+      out += extractOrderedTextContent(child);
+    } else if (tag === 'a:br') {
+      out += '\n';
+    } else {
+      out += collectOrderedText(child);
+    }
+  }
+  return out;
+}
+
 function extractBoxPct(
-  xfrm: any,
+  xfrmNode: OrderedNode | undefined,
   slideCx: number,
   slideCy: number,
+  transform: CoordTransform,
 ): { x: number; y: number; w: number; h: number } {
-  const off = xfrm?.['a:off'];
-  const ext = xfrm?.['a:ext'];
-  const x = Number(off?.['@_x'] ?? 0);
-  const y = Number(off?.['@_y'] ?? 0);
-  const cx = Number(ext?.['@_cx'] ?? slideCx * 0.5);
-  const cy = Number(ext?.['@_cy'] ?? slideCy * 0.15);
+  const xfrmChildren = getChildren(xfrmNode);
+  const offAttrs = getAttrs(findChild(xfrmChildren, 'a:off'));
+  const extAttrs = getAttrs(findChild(xfrmChildren, 'a:ext'));
+
+  const localX = Number(offAttrs['@_x'] ?? 0);
+  const localY = Number(offAttrs['@_y'] ?? 0);
+  const localCx = Number(extAttrs['@_cx'] ?? slideCx * 0.5);
+  const localCy = Number(extAttrs['@_cy'] ?? slideCy * 0.15);
+
+  const worldX = transform.offsetX + localX * transform.scaleX;
+  const worldY = transform.offsetY + localY * transform.scaleY;
+  const worldCx = localCx * transform.scaleX;
+  const worldCy = localCy * transform.scaleY;
+
   return {
-    x: Math.max(0, Math.min(98, (x / slideCx) * 100)),
-    y: Math.max(0, Math.min(98, (y / slideCy) * 100)),
-    w: Math.max(4, Math.min(100, (cx / slideCx) * 100)),
-    h: Math.max(3, Math.min(100, (cy / slideCy) * 100)),
+    x: Math.max(0, Math.min(98, (worldX / slideCx) * 100)),
+    y: Math.max(0, Math.min(98, (worldY / slideCy) * 100)),
+    w: Math.max(4, Math.min(100, (worldCx / slideCx) * 100)),
+    h: Math.max(3, Math.min(100, (worldCy / slideCy) * 100)),
   };
+}
+
+function composeGroupTransform(
+  grpNode: OrderedNode,
+  parent: CoordTransform,
+): CoordTransform {
+  const grpChildren = getChildren(grpNode);
+  const grpSpPr = findChild(grpChildren, 'p:grpSpPr');
+  const xfrm = findChild(getChildren(grpSpPr), 'a:xfrm');
+  if (!xfrm) return parent;
+
+  const xfrmChildren = getChildren(xfrm);
+  const offAttrs = getAttrs(findChild(xfrmChildren, 'a:off'));
+  const extAttrs = getAttrs(findChild(xfrmChildren, 'a:ext'));
+  const chOffAttrs = getAttrs(findChild(xfrmChildren, 'a:chOff'));
+  const chExtAttrs = getAttrs(findChild(xfrmChildren, 'a:chExt'));
+
+  const gx = Number(offAttrs['@_x'] ?? 0);
+  const gy = Number(offAttrs['@_y'] ?? 0);
+  const gcx = Number(extAttrs['@_cx'] ?? 0);
+  const gcy = Number(extAttrs['@_cy'] ?? 0);
+  const chx = Number(chOffAttrs['@_x'] ?? 0);
+  const chy = Number(chOffAttrs['@_y'] ?? 0);
+  const chcx = Number(chExtAttrs['@_cx'] ?? 0);
+  const chcy = Number(chExtAttrs['@_cy'] ?? 0);
+
+  if (gcx <= 0 || gcy <= 0 || chcx <= 0 || chcy <= 0) {
+    return parent;
+  }
+
+  const worldGx = parent.offsetX + gx * parent.scaleX;
+  const worldGy = parent.offsetY + gy * parent.scaleY;
+  const worldGcx = gcx * parent.scaleX;
+  const worldGcy = gcy * parent.scaleY;
+
+  const sx = worldGcx / chcx;
+  const sy = worldGcy / chcy;
+
+  return {
+    offsetX: worldGx - chx * sx,
+    offsetY: worldGy - chy * sy,
+    scaleX: sx,
+    scaleY: sy,
+  };
+}
+
+async function parseSlideTreeOrdered(
+  containerNode: OrderedNode | undefined,
+  zip: JSZip,
+  slidePath: string,
+  rels: Map<string, { type: string; target: string }>,
+  slideCx: number,
+  slideCy: number,
+  transform: CoordTransform,
+  imageBudget: ImageBudget,
+  elements: PptxElement[],
+): Promise<void> {
+  if (!containerNode) return;
+
+  for (const child of getChildren(containerNode)) {
+    const tag = getTagName(child);
+    if (!tag) continue;
+
+    if (tag === 'p:sp') {
+      const spChildren = getChildren(child);
+      const nvSpPr = findChild(spChildren, 'p:nvSpPr');
+      const nvPr = findChild(getChildren(nvSpPr), 'p:nvPr');
+      const ph = findChild(getChildren(nvPr), 'p:ph');
+      const phType = getAttrs(ph)['@_type'] || '';
+      const isTitle = phType === 'title' || phType === 'ctrTitle';
+
+      const spPr = findChild(spChildren, 'p:spPr');
+      const xfrm = findChild(getChildren(spPr), 'a:xfrm');
+      const box = extractBoxPct(xfrm, slideCx, slideCy, transform);
+
+      const txBody = findChild(spChildren, 'p:txBody');
+      const paragraphs = findChildren(getChildren(txBody), 'a:p')
+        .map(extractOrderedParagraph)
+        .filter((p) => p.runs.length > 0);
+      if (paragraphs.length > 0) {
+        elements.push({ type: 'text', ...box, isTitle, paragraphs });
+      }
+    } else if (tag === 'p:graphicFrame') {
+      const gfChildren = getChildren(child);
+      const xfrm = findChild(gfChildren, 'p:xfrm');
+      const box = extractBoxPct(xfrm, slideCx, slideCy, transform);
+      const graphic = findChild(gfChildren, 'a:graphic');
+      const graphicData = findChild(getChildren(graphic), 'a:graphicData');
+      const tbl = findChild(getChildren(graphicData), 'a:tbl');
+      if (tbl) {
+        const rows: string[][] = [];
+        for (const tr of findChildren(getChildren(tbl), 'a:tr')) {
+          const cells = findChildren(getChildren(tr), 'a:tc').map((tc) => {
+            const txBody = findChild(getChildren(tc), 'a:txBody');
+            return findChildren(getChildren(txBody), 'a:p')
+              .map((p) => collectOrderedText(p))
+              .join(' ')
+              .trim();
+          });
+          if (cells.length > 0) rows.push(cells);
+        }
+        if (rows.length > 0) {
+          elements.push({ type: 'table', ...box, rows });
+        }
+      }
+    } else if (tag === 'p:pic') {
+      const picChildren = getChildren(child);
+      const blipFill = findChild(picChildren, 'p:blipFill');
+      const blip = findChild(getChildren(blipFill), 'a:blip');
+      const embedId = getAttrs(blip)['@_r:embed'];
+      if (!embedId) continue;
+      const rel = rels.get(embedId);
+      if (!rel) continue;
+      const mediaPath = resolveZipTarget(slidePath, rel.target);
+      const ext = path.posix.extname(mediaPath).toLowerCase().slice(1);
+      const mime = SUPPORTED_IMAGE_MIMES[ext];
+      if (!mime) continue;
+
+      const mediaFile = zip.file(mediaPath);
+      if (!mediaFile) continue;
+      const buf = await mediaFile.async('nodebuffer');
+      if (buf.byteLength > MAX_IMAGE_BYTES) continue;
+      if (imageBudget.usedBytes + buf.byteLength > MAX_TOTAL_IMAGE_BYTES) {
+        continue;
+      }
+      imageBudget.usedBytes += buf.byteLength;
+
+      const spPr = findChild(picChildren, 'p:spPr');
+      const xfrm = findChild(getChildren(spPr), 'a:xfrm');
+      const box = extractBoxPct(xfrm, slideCx, slideCy, transform);
+      elements.push({
+        type: 'image',
+        ...box,
+        dataUri: `data:${mime};base64,${buf.toString('base64')}`,
+      });
+    } else if (tag === 'p:grpSp') {
+      const nextTransform = composeGroupTransform(child, transform);
+      await parseSlideTreeOrdered(
+        child,
+        zip,
+        slidePath,
+        rels,
+        slideCx,
+        slideCy,
+        nextTransform,
+        imageBudget,
+        elements,
+      );
+    }
+  }
 }
 
 function collectTextFromNode(node: any): string {
@@ -178,94 +460,13 @@ function collectTextFromNode(node: any): string {
   return out;
 }
 
-async function parseSlideTree(
-  spTree: any,
-  zip: JSZip,
-  slidePath: string,
-  rels: Map<string, { type: string; target: string }>,
-  slideCx: number,
-  slideCy: number,
-  elements: PptxElement[],
-): Promise<void> {
-  if (!spTree) return;
-
-  for (const sp of asArray(spTree['p:sp'])) {
-    const phType = sp?.['p:nvSpPr']?.['p:nvPr']?.['p:ph']?.['@_type'] || '';
-    const isTitle = phType === 'title' || phType === 'ctrTitle';
-    const xfrm = sp?.['p:spPr']?.['a:xfrm'];
-    const box = extractBoxPct(xfrm, slideCx, slideCy);
-    const paragraphs = asArray(sp?.['p:txBody']?.['a:p'])
-      .map(extractTextFromParagraphNode)
-      .filter((p) => p.runs.length > 0);
-    if (paragraphs.length > 0) {
-      elements.push({ type: 'text', ...box, isTitle, paragraphs });
-    }
-  }
-
-  for (const gf of asArray(spTree['p:graphicFrame'])) {
-    const xfrm = gf?.['p:xfrm'];
-    const box = extractBoxPct(xfrm, slideCx, slideCy);
-    const tbl = gf?.['a:graphic']?.['a:graphicData']?.['a:tbl'];
-    if (tbl) {
-      const rows: string[][] = [];
-      for (const tr of asArray(tbl['a:tr'])) {
-        const cells = asArray(tr['a:tc']).map((tc) =>
-          asArray(tc?.['a:txBody']?.['a:p'])
-            .map((p) => collectTextFromNode(p))
-            .join(' ')
-            .trim(),
-        );
-        if (cells.length > 0) rows.push(cells);
-      }
-      if (rows.length > 0) {
-        elements.push({ type: 'table', ...box, rows });
-      }
-    }
-  }
-
-  for (const pic of asArray(spTree['p:pic'])) {
-    const embedId = pic?.['p:blipFill']?.['a:blip']?.['@_r:embed'];
-    if (!embedId) continue;
-    const rel = rels.get(embedId);
-    if (!rel) continue;
-    const mediaPath = resolveZipTarget(slidePath, rel.target);
-    const mediaFile = zip.file(mediaPath);
-    if (!mediaFile) continue;
-    const buf = await mediaFile.async('nodebuffer');
-    if (buf.byteLength > MAX_IMAGE_BYTES) continue;
-
-    const ext = path.posix.extname(mediaPath).toLowerCase().slice(1);
-    const mime =
-      ext === 'png'
-        ? 'image/png'
-        : ext === 'jpg' || ext === 'jpeg'
-          ? 'image/jpeg'
-          : ext === 'gif'
-            ? 'image/gif'
-            : ext === 'webp'
-              ? 'image/webp'
-              : ext === 'svg'
-                ? 'image/svg+xml'
-                : 'image/png';
-    const box = extractBoxPct(pic?.['p:spPr']?.['a:xfrm'], slideCx, slideCy);
-    elements.push({
-      type: 'image',
-      ...box,
-      dataUri: `data:${mime};base64,${buf.toString('base64')}`,
-    });
-  }
-
-  for (const grp of asArray(spTree['p:grpSp'])) {
-    await parseSlideTree(grp, zip, slidePath, rels, slideCx, slideCy, elements);
-  }
-}
-
 /**
  * Parses a .pptx deck into structured slides, visual elements, embedded images, and notes.
  */
 export async function loadPptxForViewer(
   filePath: string,
 ): Promise<PptxViewerPayload> {
+  assertFileSizeLimit(filePath);
   const buf = fs.readFileSync(filePath);
   const zip = await JSZip.loadAsync(buf);
 
@@ -305,24 +506,38 @@ export async function loadPptxForViewer(
     slidePaths.push(...fallbackSlides);
   }
 
+  const identityTransform: CoordTransform = {
+    offsetX: 0,
+    offsetY: 0,
+    scaleX: 1,
+    scaleY: 1,
+  };
+  const imageBudget: ImageBudget = { usedBytes: 0 };
+
   const slides: PptxSlide[] = [];
   for (let i = 0; i < slidePaths.length; i++) {
     const slidePath = slidePaths[i];
     const slideFile = zip.file(slidePath);
     if (!slideFile) continue;
 
-    const slideParsed = xmlParser.parse(await slideFile.async('string'));
-    const spTree = slideParsed?.['p:sld']?.['p:cSld']?.['p:spTree'];
+    const slideOrdered = orderedXmlParser.parse(
+      await slideFile.async('string'),
+    ) as OrderedNode[];
+    const sldNode = findChild(slideOrdered, 'p:sld');
+    const cSldNode = findChild(getChildren(sldNode), 'p:cSld');
+    const spTreeNode = findChild(getChildren(cSldNode), 'p:spTree');
     const slideRels = await readRelsMap(zip, slidePath);
 
     const elements: PptxElement[] = [];
-    await parseSlideTree(
-      spTree,
+    await parseSlideTreeOrdered(
+      spTreeNode,
       zip,
       slidePath,
       slideRels,
       slideCx,
       slideCy,
+      identityTransform,
+      imageBudget,
       elements,
     );
 
@@ -359,6 +574,7 @@ export async function loadPptxForViewer(
       ? titleEl.paragraphs
           .map((p) => p.runs.map((r) => r.text).join(''))
           .join(' ')
+          .replace(/\s+/g, ' ')
           .trim()
       : '';
 
@@ -414,6 +630,10 @@ function parseSlideRange(rangeStr: string | undefined, total: number): Set<numbe
   return selected;
 }
 
+function formatMarkdownCell(cell: string | undefined): string {
+  return (cell ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim();
+}
+
 /**
  * Formats a .pptx deck as clean Markdown for AI analysis.
  */
@@ -436,11 +656,13 @@ export async function readPptxText(
           if (line) parts.push(`- ${line}`);
         }
       } else if (el.type === 'table' && el.rows.length > 0) {
-        const cols = Math.max(...el.rows.map((r) => r.length));
-        parts.push(`| ${el.rows[0].join(' | ')} |`);
+        const cols = Math.max(1, ...el.rows.map((r) => r.length));
+        const formatRow = (row: string[]) =>
+          `| ${Array.from({ length: cols }, (_, idx) => formatMarkdownCell(row[idx])).join(' | ')} |`;
+        parts.push(formatRow(el.rows[0]));
         parts.push(`| ${Array.from({ length: cols }, () => '---').join(' | ')} |`);
         for (const row of el.rows.slice(1)) {
-          parts.push(`| ${row.join(' | ')} |`);
+          parts.push(formatRow(row));
         }
       }
     }

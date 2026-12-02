@@ -1,4 +1,4 @@
-Antigravity's built-in `read_file` tool and built-in file previewer cannot render Office documents (`.docx`, `.doc`, `.xlsx`, `.xls`, `.pptx`).
+Antigravity's built-in `read_file` tool and built-in file previewer cannot render Office documents (`.docx`, `.doc`, `.xlsx`, `.xls`, `.csv`, `.pptx`).
 
 Whenever the user wants to view, inspect, read, create, or edit Office documents, follow these rules strictly:
 

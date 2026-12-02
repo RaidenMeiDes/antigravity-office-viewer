@@ -29,6 +29,189 @@ export const SUPPORTED_EXTENSIONS = new Set([
   '.pptx',
 ]);
 
+export const MAX_OFFICE_FILE_BYTES = 100 * 1024 * 1024;
+
+/**
+ * Checks whether a raw or resolved path targets a UNC network share (\\host\share or //host/share).
+ */
+export function isUncPath(inputPath: string): boolean {
+  let raw = inputPath.trim();
+  if (
+    (raw.startsWith('"') && raw.endsWith('"')) ||
+    (raw.startsWith("'") && raw.endsWith("'"))
+  ) {
+    raw = raw.slice(1, -1).trim();
+  }
+  if (/^file:\/\/[^/]/i.test(raw)) {
+    const rest = raw.slice('file://'.length);
+    if (!rest.toLowerCase().startsWith('localhost/')) {
+      return true;
+    }
+  }
+  return raw.startsWith('\\\\') || raw.startsWith('//');
+}
+
+/**
+ * Verifies a file does not exceed the configured byte size limit before loading into memory.
+ */
+export function assertFileSizeLimit(
+  filePath: string,
+  maxBytes = MAX_OFFICE_FILE_BYTES,
+): number {
+  const stat = fs.statSync(filePath);
+  if (stat.size > maxBytes) {
+    const mb = (stat.size / (1024 * 1024)).toFixed(1);
+    const limitMb = Math.round(maxBytes / (1024 * 1024));
+    throw new Error(`文件过大 (${mb} MB)，超过 ${limitMb} MB 安全上限`);
+  }
+  return stat.size;
+}
+
+/**
+ * Atomically writes a file via a unique temporary sibling file and rename,
+ * with Windows EPERM/EBUSY retry and safe fallback when overwriting an existing file.
+ */
+export function atomicWriteFileSync(
+  targetPath: string,
+  data: string | Buffer,
+): void {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(targetPath)}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`,
+  );
+  try {
+    if (typeof data === 'string') {
+      fs.writeFileSync(tmpPath, data, 'utf-8');
+    } else {
+      fs.writeFileSync(tmpPath, data);
+    }
+    let renamed = false;
+    let lastErr: any = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        fs.renameSync(tmpPath, targetPath);
+        renamed = true;
+        break;
+      } catch (err: any) {
+        lastErr = err;
+        const code = err?.code;
+        if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') {
+          throw err;
+        }
+        // Brief busy-wait before retry on transient Windows file-lock / AV scan
+        const until = Date.now() + 25 * (attempt + 1);
+        while (Date.now() < until) {
+          // spin
+        }
+      }
+    }
+    if (!renamed) {
+      if (process.platform === 'win32') {
+        fs.copyFileSync(tmpPath, targetPath);
+      } else {
+        throw lastErr;
+      }
+    }
+  } finally {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {}
+  }
+}
+
+/**
+ * Enforces an LRU cap on a cache directory by file count and cumulative byte size,
+ * while cleaning up stale temporary files.
+ */
+export function pruneCacheDir(
+  dir: string,
+  maxFiles = 100,
+  maxBytes = 500 * 1024 * 1024,
+): void {
+  try {
+    if (!fs.existsSync(dir)) return;
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    const now = Date.now();
+    const files: Array<{ fullPath: string; size: number; lastUsedMs: number }> = [];
+    let totalBytes = 0;
+
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const fullPath = path.join(dir, entry.name);
+      try {
+        const st = fs.statSync(fullPath);
+        if (entry.name.endsWith('.tmp')) {
+          if (now - st.mtimeMs > 10 * 60 * 1000) {
+            fs.rmSync(fullPath, { force: true });
+          }
+          continue;
+        }
+        const lastUsedMs = Math.max(st.atimeMs || 0, st.mtimeMs || 0);
+        files.push({ fullPath, size: st.size, lastUsedMs });
+        totalBytes += st.size;
+      } catch {}
+    }
+
+    if (files.length <= maxFiles && totalBytes <= maxBytes) return;
+
+    files.sort((a, b) => a.lastUsedMs - b.lastUsedMs);
+    let remainingCount = files.length;
+    for (const item of files) {
+      if (remainingCount <= maxFiles && totalBytes <= maxBytes) break;
+      try {
+        fs.rmSync(item.fullPath, { force: true });
+        remainingCount--;
+        totalBytes -= item.size;
+      } catch {}
+    }
+  } catch {}
+}
+
+/**
+ * Removes leftover temporary upload files on startup.
+ */
+export function cleanupStaleUploads(
+  tmpDir: string,
+  maxAgeMs = 30 * 60 * 1000,
+): void {
+  try {
+    if (!fs.existsSync(tmpDir)) return;
+    const now = Date.now();
+    for (const entry of fs.readdirSync(tmpDir, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const fullPath = path.join(tmpDir, entry.name);
+      try {
+        const st = fs.statSync(fullPath);
+        if (now - st.mtimeMs >= maxAgeMs) {
+          fs.rmSync(fullPath, { force: true });
+        }
+      } catch {}
+    }
+  } catch {}
+}
+
+function hasMagicHeader(filePath: string, expected: Buffer): boolean {
+  let fd: number | null = null;
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size < expected.length) return false;
+    fd = fs.openSync(filePath, 'r');
+    const head = Buffer.alloc(expected.length);
+    const bytesRead = fs.readSync(fd, head, 0, expected.length, 0);
+    return bytesRead === expected.length && head.equals(expected);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
 /**
  * Normalizes a local file path or file:// URI and verifies that the target file exists.
  */
@@ -106,7 +289,7 @@ export class RecentFilesStore {
       openedAt: new Date().toISOString(),
     });
     const trimmed = items.slice(0, 20);
-    fs.writeFileSync(this.filePath, JSON.stringify(trimmed, null, 2), 'utf-8');
+    atomicWriteFileSync(this.filePath, JSON.stringify(trimmed, null, 2));
     return trimmed;
   }
 }
@@ -170,7 +353,7 @@ export class PinnedFoldersStore {
     );
     items.unshift(resolved);
     const trimmed = items.slice(0, 12);
-    fs.writeFileSync(this.filePath, JSON.stringify(trimmed, null, 2), 'utf-8');
+    atomicWriteFileSync(this.filePath, JSON.stringify(trimmed, null, 2));
     return trimmed;
   }
 
@@ -179,79 +362,9 @@ export class PinnedFoldersStore {
     const items = this.list().filter(
       (item) => item.toLowerCase() !== resolved.toLowerCase(),
     );
-    fs.writeFileSync(this.filePath, JSON.stringify(items, null, 2), 'utf-8');
+    atomicWriteFileSync(this.filePath, JSON.stringify(items, null, 2));
     return items;
   }
-}
-
-/**
- * Recursively scans pinned folders for supported Office documents, sorted by mtimeMs descending.
- */
-export function scanOfficeFilesInFolders(
-  folders: string[],
-  maxDepth = 3,
-  maxFilesPerFolder = 60,
-): FolderScanResult[] {
-  return folders.map((folder) => {
-    const resolvedFolder = path.resolve(folder);
-    const folderName = path.basename(resolvedFolder) || resolvedFolder;
-    if (!fs.existsSync(resolvedFolder)) {
-      return { folder: resolvedFolder, folderName, exists: false, files: [] };
-    }
-    let rootStat: fs.Stats;
-    try {
-      rootStat = fs.statSync(resolvedFolder);
-    } catch {
-      return { folder: resolvedFolder, folderName, exists: false, files: [] };
-    }
-    if (!rootStat.isDirectory()) {
-      return { folder: resolvedFolder, folderName, exists: false, files: [] };
-    }
-
-    const collected: ScannedOfficeFile[] = [];
-    const walk = (dir: string, depth: number) => {
-      if (depth > maxDepth) return;
-      let entries: fs.Dirent[];
-      try {
-        entries = fs.readdirSync(dir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      for (const entry of entries) {
-        if (entry.name.startsWith('~$')) continue;
-        const fullPath = path.join(dir, entry.name);
-        if (entry.isDirectory()) {
-          if (IGNORED_SCAN_DIRS.has(entry.name)) continue;
-          walk(fullPath, depth + 1);
-        } else if (entry.isFile()) {
-          const ext = path.extname(entry.name).toLowerCase();
-          if (!SUPPORTED_EXTENSIONS.has(ext)) continue;
-          try {
-            const st = fs.statSync(fullPath);
-            collected.push({
-              path: fullPath,
-              name: entry.name,
-              relPath: path.relative(resolvedFolder, fullPath),
-              ext,
-              size: st.size,
-              mtimeMs: st.mtimeMs,
-            });
-          } catch {
-            // skip unreadable files
-          }
-        }
-      }
-    };
-
-    walk(resolvedFolder, 0);
-    collected.sort((a, b) => b.mtimeMs - a.mtimeMs);
-    return {
-      folder: resolvedFolder,
-      folderName,
-      exists: true,
-      files: collected.slice(0, maxFilesPerFolder),
-    };
-  });
 }
 
 /**
@@ -326,9 +439,37 @@ export async function scanOfficeFilesInFoldersAsync(
 }
 
 /**
- * Opens a native Windows folder browser dialog.
+ * Opens a native folder browser dialog (Windows PowerShell / macOS osascript).
  */
 export function openFolderDialog(): Promise<string | null> {
+  if (process.platform === 'darwin') {
+    return new Promise((resolve, reject) => {
+      execFile(
+        'osascript',
+        ['-e', 'POSIX path of (choose folder with prompt "选择包含 Office 文档的项目文件夹")'],
+        { encoding: 'utf8', timeout: 120000 },
+        (err, stdout, stderr) => {
+          if (err) {
+            if (/User canceled|\(-128\)/i.test(`${stderr || ''} ${err.message}`)) {
+              resolve(null);
+              return;
+            }
+            reject(new Error(`打开文件夹选择框失败: ${stderr || err.message}`));
+            return;
+          }
+          const selected = (stdout || '').trim();
+          resolve(selected.length > 0 ? selected : null);
+        },
+      );
+    });
+  }
+
+  if (process.platform !== 'win32') {
+    return Promise.reject(
+      new Error('当前系统不支持原生文件夹选择框，请直接输入文件夹路径'),
+    );
+  }
+
   return new Promise((resolve, reject) => {
     const script = `
       [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -367,9 +508,40 @@ export function openFolderDialog(): Promise<string | null> {
 }
 
 /**
- * Opens a native Windows file picker dialog for Office documents.
+ * Opens a native file picker dialog for Office documents (Windows PowerShell / macOS osascript).
  */
 export function openFileDialog(): Promise<string | null> {
+  if (process.platform === 'darwin') {
+    return new Promise((resolve, reject) => {
+      execFile(
+        'osascript',
+        [
+          '-e',
+          'POSIX path of (choose file with prompt "选择要预览的 Office 文档" of type {"docx", "doc", "xlsx", "xls", "csv", "pptx"})',
+        ],
+        { encoding: 'utf8', timeout: 120000 },
+        (err, stdout, stderr) => {
+          if (err) {
+            if (/User canceled|\(-128\)/i.test(`${stderr || ''} ${err.message}`)) {
+              resolve(null);
+              return;
+            }
+            reject(new Error(`打开文件选择框失败: ${stderr || err.message}`));
+            return;
+          }
+          const selected = (stdout || '').trim();
+          resolve(selected.length > 0 ? selected : null);
+        },
+      );
+    });
+  }
+
+  if (process.platform !== 'win32') {
+    return Promise.reject(
+      new Error('当前系统不支持原生文件选择框，请直接输入路径或拖入文件'),
+    );
+  }
+
   return new Promise((resolve, reject) => {
     const script = `
       [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -410,41 +582,84 @@ export function openFileDialog(): Promise<string | null> {
 }
 
 /**
- * Opens a file in the system default application or reveals it in Windows Explorer.
+ * Opens a file in the system default application or reveals it in the system file manager.
  */
 export function openExternal(
   filePath: string,
   action: 'open' | 'reveal' = 'open',
 ): void {
-  if (action === 'reveal') {
-    const child = spawn('explorer.exe', [`/select,${filePath}`], {
-      detached: true,
-      stdio: 'ignore',
-    });
+  if (process.platform === 'win32') {
+    if (action === 'reveal') {
+      const child = spawn(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-Command',
+          'Start-Process -FilePath explorer.exe -ArgumentList (\'/select,"\' + $env:OFFICE_TARGET_PATH.Replace(\'"\', \'""\') + \'"\')',
+        ],
+        {
+          env: { ...process.env, OFFICE_TARGET_PATH: filePath },
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true,
+        },
+      );
+      child.on('error', () => {});
+      child.unref();
+      return;
+    }
+    const child = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-Command', 'Invoke-Item -LiteralPath $env:OFFICE_TARGET_PATH'],
+      {
+        env: { ...process.env, OFFICE_TARGET_PATH: filePath },
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      },
+    );
+    child.on('error', () => {});
     child.unref();
     return;
   }
-  const child = spawn(
-    'powershell.exe',
-    ['-NoProfile', '-Command', 'Start-Process -LiteralPath $env:OFFICE_TARGET_PATH'],
-    {
-      env: { ...process.env, OFFICE_TARGET_PATH: filePath },
+
+  if (process.platform === 'darwin') {
+    const args = action === 'reveal' ? ['-R', filePath] : [filePath];
+    const child = spawn('open', args, {
       detached: true,
       stdio: 'ignore',
-      windowsHide: true,
-    },
-  );
+    });
+    child.on('error', () => {});
+    child.unref();
+    return;
+  }
+
+  const target = action === 'reveal' ? path.dirname(filePath) : filePath;
+  const child = spawn('xdg-open', [target], {
+    detached: true,
+    stdio: 'ignore',
+  });
+  child.on('error', () => {});
   child.unref();
 }
 
+const DOCX_MAGIC = Buffer.from([0x50, 0x4b]);
+const docToDocxInFlight = new Map<string, Promise<string>>();
+
 /**
  * Converts a legacy binary .doc file to .docx using local Microsoft Word COM automation,
- * caching the result by file path, size, and mtime.
+ * caching the result atomically by file path, size, and mtime with in-flight deduplication.
  */
 export function convertDocToDocx(
   docPath: string,
   cacheDir: string,
 ): Promise<string> {
+  if (process.platform !== 'win32') {
+    return Promise.reject(
+      new Error('旧版 .doc 转换仅支持 Windows（需要本机安装 Microsoft Word）'),
+    );
+  }
+
   fs.mkdirSync(cacheDir, { recursive: true });
   const stat = fs.statSync(docPath);
   const hash = crypto
@@ -454,10 +669,20 @@ export function convertDocToDocx(
     .slice(0, 24);
   const cachedPath = path.join(cacheDir, `${hash}.docx`);
   if (fs.existsSync(cachedPath)) {
-    return Promise.resolve(cachedPath);
+    if (hasMagicHeader(cachedPath, DOCX_MAGIC)) {
+      return Promise.resolve(cachedPath);
+    }
+    try {
+      fs.rmSync(cachedPath, { force: true });
+    } catch {}
   }
 
-  return new Promise((resolve, reject) => {
+  const existing = docToDocxInFlight.get(cachedPath);
+  if (existing) return existing;
+
+  const tmpPath = `${cachedPath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+
+  const promise = new Promise<string>((resolve, reject) => {
     const script = `
       [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
       $src = $env:OFFICE_DOC_SRC
@@ -485,24 +710,47 @@ export function convertDocToDocx(
       'powershell.exe',
       ['-NoProfile', '-STA', '-Command', script],
       {
-        env: { ...process.env, OFFICE_DOC_SRC: docPath, OFFICE_DOC_DST: cachedPath },
+        env: { ...process.env, OFFICE_DOC_SRC: docPath, OFFICE_DOC_DST: tmpPath },
         encoding: 'utf8',
         timeout: 25000,
         windowsHide: true,
       },
       (err, _stdout, stderr) => {
-        if (err || !fs.existsSync(cachedPath)) {
+        try {
+          if (err || !hasMagicHeader(tmpPath, DOCX_MAGIC)) {
+            reject(
+              new Error(
+                `无法转换旧版 .doc 文件（需要本机安装 Microsoft Word）: ${stderr || err?.message || '生成的 .docx 文件无效'}`,
+              ),
+            );
+            return;
+          }
+          fs.renameSync(tmpPath, cachedPath);
+          pruneCacheDir(cacheDir);
+          resolve(cachedPath);
+        } catch (renameErr: any) {
+          if (hasMagicHeader(cachedPath, DOCX_MAGIC)) {
+            resolve(cachedPath);
+            return;
+          }
           reject(
             new Error(
-              `无法转换旧版 .doc 文件（需要本机安装 Microsoft Word）: ${stderr || err?.message || '未知错误'}`,
+              `保存转换后的 .docx 缓存失败: ${renameErr?.message || String(renameErr)}`,
             ),
           );
-          return;
+        } finally {
+          try {
+            if (fs.existsSync(tmpPath)) fs.rmSync(tmpPath, { force: true });
+          } catch {}
         }
-        resolve(cachedPath);
       },
     );
+  }).finally(() => {
+    docToDocxInFlight.delete(cachedPath);
   });
+
+  docToDocxInFlight.set(cachedPath, promise);
+  return promise;
 }
 
 /**
@@ -580,75 +828,7 @@ export class ActiveFileStore {
       ext: file.ext,
       updatedAt: new Date().toISOString(),
     };
-    fs.writeFileSync(this.filePath, JSON.stringify(info, null, 2), 'utf-8');
+    atomicWriteFileSync(this.filePath, JSON.stringify(info, null, 2));
     return info;
   }
-}
-
-/**
- * Converts a .docx or .doc file to PDF via headless Microsoft Word COM automation,
- * caching the output by file path, size, and mtimeMs.
- */
-export function convertWordToPdf(
-  wordPath: string,
-  cacheDir: string,
-): Promise<string> {
-  fs.mkdirSync(cacheDir, { recursive: true });
-  const stat = fs.statSync(wordPath);
-  const hash = crypto
-    .createHash('sha256')
-    .update(`${wordPath}|${stat.size}|${stat.mtimeMs}|pdf`)
-    .digest('hex')
-    .slice(0, 24);
-  const cachedPdf = path.join(cacheDir, `${hash}.pdf`);
-  if (fs.existsSync(cachedPdf)) {
-    return Promise.resolve(cachedPdf);
-  }
-
-  return new Promise((resolve, reject) => {
-    const script = `
-      [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-      $src = $env:OFFICE_PDF_SRC
-      $dst = $env:OFFICE_PDF_DST
-      $word = $null
-      $doc = $null
-      try {
-        $word = New-Object -ComObject Word.Application
-        $word.Visible = $false
-        $word.DisplayAlerts = 0
-        $doc = $word.Documents.Open($src, $false, $true)
-        $doc.ExportAsFixedFormat($dst, 17)
-      } finally {
-        if ($doc -ne $null) {
-          try { $doc.Close($false) } catch {}
-          [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($doc)
-        }
-        if ($word -ne $null) {
-          try { $word.Quit($false) } catch {}
-          [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($word)
-        }
-      }
-    `;
-    execFile(
-      'powershell.exe',
-      ['-NoProfile', '-STA', '-Command', script],
-      {
-        env: { ...process.env, OFFICE_PDF_SRC: wordPath, OFFICE_PDF_DST: cachedPdf },
-        encoding: 'utf8',
-        timeout: 35000,
-        windowsHide: true,
-      },
-      (err, _stdout, stderr) => {
-        if (err || !fs.existsSync(cachedPdf)) {
-          reject(
-            new Error(
-              `Word 原版 PDF 转换失败（需要本机安装 Microsoft Word）: ${stderr || err?.message || '未知错误'}`,
-            ),
-          );
-          return;
-        }
-        resolve(cachedPdf);
-      },
-    );
-  });
 }

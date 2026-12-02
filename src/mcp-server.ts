@@ -18,6 +18,11 @@ import {
 import { readWorkbookText, writeWorkbook } from './parsers/xlsx.js';
 import { readPptxText } from './parsers/pptx.js';
 
+declare const PACKAGE_VERSION: string;
+
+const SERVER_VERSION =
+  typeof PACKAGE_VERSION !== 'undefined' ? PACKAGE_VERSION : '2.1.0';
+
 async function main(): Promise<void> {
   const dataDir = resolveSharedDataDir();
   const cacheDir = path.join(dataDir, 'doc-cache');
@@ -26,7 +31,7 @@ async function main(): Promise<void> {
 
   const server = new McpServer({
     name: 'office-viewer',
-    version: '2.1.0',
+    version: SERVER_VERSION,
   });
 
   function trackAndLink(filePath: string) {

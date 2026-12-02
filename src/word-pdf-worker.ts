@@ -2,16 +2,46 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { pruneCacheDir } from './win-helpers.js';
 
 interface PendingJob {
   src: string;
   dst: string;
+  tmpDst: string;
+  cacheDir: string;
   resolve: (dst: string) => void;
   reject: (err: Error) => void;
 }
 
 const IDLE_SHUTDOWN_MS = 120_000;
 const JOB_TIMEOUT_MS = 35_000;
+const PDF_MAGIC = Buffer.from('%PDF-', 'ascii');
+
+function isValidPdfFile(filePath: string): boolean {
+  let fd: number | null = null;
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size < PDF_MAGIC.length) return false;
+    fd = fs.openSync(filePath, 'r');
+    const head = Buffer.alloc(PDF_MAGIC.length);
+    const bytesRead = fs.readSync(fd, head, 0, PDF_MAGIC.length, 0);
+    return bytesRead === PDF_MAGIC.length && head.equals(PDF_MAGIC);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+function safeRemoveFile(filePath: string): void {
+  try {
+    if (fs.existsSync(filePath)) fs.rmSync(filePath, { force: true });
+  } catch {}
+}
 
 /**
  * Persistent warm Microsoft Word COM worker that converts .docx/.doc files to cached PDFs
@@ -19,6 +49,7 @@ const JOB_TIMEOUT_MS = 35_000;
  */
 export class WordPdfWorker {
   private proc: ChildProcessWithoutNullStreams | null = null;
+  private wordPid: number | null = null;
   private stdoutBuf = '';
   private stderrBuf = '';
   private queue: Array<{
@@ -46,14 +77,17 @@ export class WordPdfWorker {
 
   hasCache(wordPath: string, cacheDir: string): boolean {
     try {
-      return fs.existsSync(this.getCachePath(wordPath, cacheDir));
+      const cached = this.getCachePath(wordPath, cacheDir);
+      if (isValidPdfFile(cached)) return true;
+      if (fs.existsSync(cached)) safeRemoveFile(cached);
+      return false;
     } catch {
       return false;
     }
   }
 
   prewarm(wordPath: string, cacheDir: string): void {
-    if (this.disposed) return;
+    if (this.disposed || process.platform !== 'win32') return;
     try {
       const stat = fs.statSync(wordPath);
       if (stat.size > 25 * 1024 * 1024) return;
@@ -64,19 +98,34 @@ export class WordPdfWorker {
   }
 
   convert(wordPath: string, cacheDir: string): Promise<string> {
+    if (process.platform !== 'win32') {
+      return Promise.reject(
+        new Error('Word 原版 PDF 转换仅支持 Windows（需要本机安装 Microsoft Word）'),
+      );
+    }
+
     fs.mkdirSync(cacheDir, { recursive: true });
     const cachedPdf = this.getCachePath(wordPath, cacheDir);
-    if (fs.existsSync(cachedPdf)) {
+    if (isValidPdfFile(cachedPdf)) {
       return Promise.resolve(cachedPdf);
+    }
+    if (fs.existsSync(cachedPdf)) {
+      safeRemoveFile(cachedPdf);
     }
 
     const existing = this.inFlight.get(cachedPdf);
     if (existing) return existing;
 
+    const tmpDst = `${cachedPdf}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+
     const promise = new Promise<string>((resolve, reject) => {
-      this.enqueue({ src: wordPath, dst: cachedPdf, resolve, reject }, false);
+      this.enqueue(
+        { src: wordPath, dst: cachedPdf, tmpDst, cacheDir, resolve, reject },
+        false,
+      );
     }).finally(() => {
       this.inFlight.delete(cachedPdf);
+      safeRemoveFile(tmpDst);
     });
 
     this.inFlight.set(cachedPdf, promise);
@@ -100,11 +149,21 @@ export class WordPdfWorker {
       $sr = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
       $word = $null
       $anchor = $null
+      $wordPid = 0
       try {
+        $beforePids = @(Get-Process -Name WINWORD -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
         $word = New-Object -ComObject Word.Application
         $word.Visible = $false
         $word.DisplayAlerts = 0
         $anchor = $word.Documents.Add()
+        try {
+          $afterPids = @(Get-Process -Name WINWORD -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+          $diff = @($afterPids | Where-Object { $beforePids -notcontains $_ })
+          if ($diff.Count -ge 1) { $wordPid = [int]$diff[0] }
+        } catch {}
+        $readyJson = @{ ready = $true; wordPid = $wordPid } | ConvertTo-Json -Compress
+        [Console]::Out.WriteLine($readyJson)
+        [Console]::Out.Flush()
         while (($line = $sr.ReadLine()) -ne $null) {
           if ([string]::IsNullOrWhiteSpace($line)) { continue }
           $doc = $null
@@ -139,6 +198,7 @@ export class WordPdfWorker {
 
     this.stdoutBuf = '';
     this.stderrBuf = '';
+    this.wordPid = null;
     const child = spawn(
       'powershell.exe',
       ['-NoProfile', '-STA', '-Command', script],
@@ -150,6 +210,33 @@ export class WordPdfWorker {
 
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
+
+    child.stdin.on('error', () => {});
+
+    child.on('error', (err) => {
+      if (this.proc === child) {
+        this.proc = null;
+        this.wordPid = null;
+      }
+      if (this.current) {
+        const cur = this.current;
+        clearTimeout(cur.timer);
+        this.current = null;
+        safeRemoveFile(cur.job.tmpDst);
+        cur.job.reject(
+          new Error(`启动 Word PDF 服务失败: ${err.message}`),
+        );
+      }
+      while (this.queue.length > 0) {
+        const item = this.queue.shift();
+        if (item) {
+          safeRemoveFile(item.job.tmpDst);
+          item.job.reject(
+            new Error(`启动 Word PDF 服务失败: ${err.message}`),
+          );
+        }
+      }
+    });
 
     child.stdout.on('data', (chunk: string) => {
       this.stdoutBuf += chunk;
@@ -172,11 +259,13 @@ export class WordPdfWorker {
     child.on('exit', (code) => {
       if (this.proc === child) {
         this.proc = null;
+        this.wordPid = null;
       }
       if (this.current) {
         const cur = this.current;
         clearTimeout(cur.timer);
         this.current = null;
+        safeRemoveFile(cur.job.tmpDst);
         if (!cur.retried && !this.disposed) {
           this.enqueue(cur.job, true);
         } else {
@@ -195,24 +284,55 @@ export class WordPdfWorker {
   }
 
   private handleLine(line: string): void {
+    let parsed: any;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      const cur = this.current;
+      if (!cur) return;
+      clearTimeout(cur.timer);
+      this.current = null;
+      safeRemoveFile(cur.job.tmpDst);
+      cur.job.reject(new Error(`Word PDF 服务返回无效响应: ${line}`));
+      this.pump();
+      return;
+    }
+
+    if (parsed?.ready === true) {
+      this.wordPid =
+        typeof parsed.wordPid === 'number' && parsed.wordPid > 0
+          ? parsed.wordPid
+          : null;
+      return;
+    }
+
     const cur = this.current;
     if (!cur) return;
     clearTimeout(cur.timer);
     this.current = null;
 
-    try {
-      const parsed = JSON.parse(line);
-      if (parsed?.ok && fs.existsSync(cur.job.dst)) {
+    if (parsed?.ok && isValidPdfFile(cur.job.tmpDst)) {
+      try {
+        fs.renameSync(cur.job.tmpDst, cur.job.dst);
+        pruneCacheDir(cur.job.cacheDir);
         cur.job.resolve(cur.job.dst);
-      } else {
-        cur.job.reject(
-          new Error(
-            `Word 原版 PDF 转换失败: ${parsed?.error || '未生成 PDF 文件'}`,
-          ),
-        );
+      } catch (err: any) {
+        safeRemoveFile(cur.job.tmpDst);
+        if (isValidPdfFile(cur.job.dst)) {
+          cur.job.resolve(cur.job.dst);
+        } else {
+          cur.job.reject(
+            new Error(`保存 PDF 缓存失败: ${err?.message || String(err)}`),
+          );
+        }
       }
-    } catch {
-      cur.job.reject(new Error(`Word PDF 服务返回无效响应: ${line}`));
+    } else {
+      safeRemoveFile(cur.job.tmpDst);
+      cur.job.reject(
+        new Error(
+          `Word 原版 PDF 转换失败: ${parsed?.error || '未生成有效 PDF 文件'}`,
+        ),
+      );
     }
 
     this.pump();
@@ -227,7 +347,7 @@ export class WordPdfWorker {
     }
 
     // Re-check cache in case a previous job produced the same file
-    if (fs.existsSync(next.job.dst)) {
+    if (isValidPdfFile(next.job.dst)) {
       next.job.resolve(next.job.dst);
       this.pump();
       return;
@@ -237,6 +357,7 @@ export class WordPdfWorker {
     const timer = setTimeout(() => {
       if (this.current?.job === next.job) {
         this.current = null;
+        safeRemoveFile(next.job.tmpDst);
         this.killProc();
         next.job.reject(new Error('Word 原版 PDF 转换超时 (35s)'));
         this.pump();
@@ -244,8 +365,18 @@ export class WordPdfWorker {
     }, JOB_TIMEOUT_MS);
 
     this.current = { ...next, timer };
-    const payload = JSON.stringify({ src: next.job.src, dst: next.job.dst });
-    child.stdin.write(`${payload}\n`, 'utf8');
+    const payload = JSON.stringify({ src: next.job.src, dst: next.job.tmpDst });
+    try {
+      child.stdin.write(`${payload}\n`, 'utf8');
+    } catch (err: any) {
+      clearTimeout(timer);
+      this.current = null;
+      safeRemoveFile(next.job.tmpDst);
+      next.job.reject(
+        new Error(`写入 Word PDF 服务失败: ${err?.message || String(err)}`),
+      );
+      this.pump();
+    }
   }
 
   private scheduleIdleShutdown(): void {
@@ -265,10 +396,22 @@ export class WordPdfWorker {
     }
   }
 
-  private gracefulCloseProc(): void {
+  private terminateWordPid(pid: number | null): void {
+    if (!pid || process.platform !== 'win32') return;
+    try {
+      const killer = spawn('taskkill', ['/PID', String(pid), '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      killer.on('error', () => {});
+      killer.unref();
+    } catch {}
+  }
+
+  private gracefulCloseProc(): ChildProcessWithoutNullStreams | null {
     const child = this.proc;
     this.proc = null;
-    if (!child) return;
+    if (!child) return null;
     try {
       child.stdin.end();
     } catch {
@@ -276,15 +419,20 @@ export class WordPdfWorker {
         child.kill();
       } catch {}
     }
+    return child;
   }
 
   private killProc(): void {
     const child = this.proc;
+    const pid = this.wordPid;
     this.proc = null;
-    if (!child) return;
-    try {
-      child.kill();
-    } catch {}
+    this.wordPid = null;
+    if (child) {
+      try {
+        child.kill();
+      } catch {}
+    }
+    this.terminateWordPid(pid);
   }
 
   dispose(): void {
@@ -292,13 +440,62 @@ export class WordPdfWorker {
     this.clearIdleTimer();
     if (this.current) {
       clearTimeout(this.current.timer);
+      safeRemoveFile(this.current.job.tmpDst);
       this.current.job.reject(new Error('Word PDF 服务已关闭'));
       this.current = null;
     }
     while (this.queue.length > 0) {
       const item = this.queue.shift();
-      item?.job.reject(new Error('Word PDF 服务已关闭'));
+      if (item) {
+        safeRemoveFile(item.job.tmpDst);
+        item.job.reject(new Error('Word PDF 服务已关闭'));
+      }
     }
     this.gracefulCloseProc();
+  }
+
+  async disposeAsync(timeoutMs = 1500): Promise<void> {
+    this.disposed = true;
+    this.clearIdleTimer();
+    if (this.current) {
+      clearTimeout(this.current.timer);
+      safeRemoveFile(this.current.job.tmpDst);
+      this.current.job.reject(new Error('Word PDF 服务已关闭'));
+      this.current = null;
+    }
+    while (this.queue.length > 0) {
+      const item = this.queue.shift();
+      if (item) {
+        safeRemoveFile(item.job.tmpDst);
+        item.job.reject(new Error('Word PDF 服务已关闭'));
+      }
+    }
+    const child = this.gracefulCloseProc();
+    const pid = this.wordPid;
+    if (!child || child.exitCode !== null || child.killed) {
+      this.wordPid = null;
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        try {
+          child.kill();
+        } catch {}
+        this.terminateWordPid(pid);
+        this.wordPid = null;
+        done();
+      }, timeoutMs);
+      child.once('exit', () => {
+        this.wordPid = null;
+        done();
+      });
+    });
   }
 }
