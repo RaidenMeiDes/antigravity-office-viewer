@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" width="72" height="72" alt="Office Viewer Logo" />
   <h1>Antigravity Office Viewer</h1>
   <p><strong>Antigravity Sidecar 右侧面板 Office 文档预览与读写插件</strong></p>
-  <p>聊天左键直开右侧面板 · Word / Excel / PowerPoint 预览 · Word 原版保真 PDF 切换 · 项目文件夹抽屉 · 实时热刷新</p>
+  <p>聊天左键直开右侧面板 · Word / Excel / PowerPoint 预览 · Word/PPT 原版 PDF 保真与划词检索 · Excel 局部编辑 · 实时热刷新</p>
   <p>
     <a href="https://github.com/RaidenMeiDes/antigravity-office-viewer/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RaidenMeiDes/antigravity-office-viewer/ci.yml?label=CI" height="20" alt="CI" /></a>
     <a href="https://github.com/RaidenMeiDes/antigravity-office-viewer/releases"><img src="https://img.shields.io/github/v/release/RaidenMeiDes/antigravity-office-viewer?color=2563eb" height="20" alt="Release" /></a>
@@ -52,12 +52,14 @@
 
 - **聊天左键直开右侧预览**：通过 `sidecar://office-viewer/viewer/ui.html?path=...` 专属链接直接在 Antigravity 右侧辅助面板打开文档，彻底替代无法渲染 Office 文件的 `file:///` 链接。
 - **多格式预览与文本提取**：支持 `.docx`、`.doc`、`.xlsx`、`.xls`、`.csv`、`.pptx` 的可视化渲染与结构化 Markdown / 表格 / 演讲者备注提取。
-- **Word 双渲染引擎**：
-  - **极速前端渲染**：基于 `docx-preview` 与 `mammoth` 在浏览器侧毫秒级渲染，并支持纯阅读模式切换。
-  - **原版保真 PDF 模式**：在 Windows 下通过常驻 Microsoft Word COM Worker 将文档转为缓存 PDF，配合 `pdfjs-dist`（内置 CJK 字符映射与标准字体）实现与桌面端一致的分页保真预览；未安装 Word 时自动回退至纯 JS 渲染。
-- **Excel / CSV 与 PowerPoint 专属视图**：Excel 支持多工作表切换与分页浏览；PowerPoint 支持逐页幻灯片预览与演讲者备注查看。
-- **工作区效率增强**：内置项目文件夹抽屉（自动扫描工作区与固定文件夹中的 Office 文件）、最近打开记录、拖拽上传、系统原生文件选择框，以及基于 SSE（Server-Sent Events）的文件修改实时热刷新。
-- **AI 读写与生成工具**：模型可直接读取文档内容、生成排版整洁的 `.docx` / `.xlsx` 文件，或在保留原有格式的前提下精准替换 `.docx` 正文、表格及页眉页脚文本。
+- **Word 双渲染引擎 & 原版 PDF 文本层**：
+  - **极速前端渲染**：基于 `docx-preview` 与 `mammoth` 在浏览器侧毫秒级渲染，支持纯净阅读模式切换。
+  - **原版保真 PDF 模式**：在 Windows 下通过常驻 Microsoft Word COM Worker 将文档转为缓存 PDF，配合 `pdfjs-dist`（内置 CJK 字符映射、标准字体与透明可选中 `TextLayer`）实现与桌面端一致的分页保真预览，且支持**划词复制与原文搜索**；未安装 Word 时自动回退至纯 JS 渲染。
+- **Excel / CSV 大表与 PowerPoint 原版模式**：
+  - **Excel / CSV**：多工作表切换、服务端工作簿 LRU 缓存与全表 `q=` 筛选、增量行追加与跨分页合并单元格缝合、首行冻结、数值右对齐、整行复制与一键导出 Markdown。
+  - **PowerPoint**：支持 `幻灯片` / `原版` / `大纲` 三态切换（Windows 下通过常驻 PowerPoint COM Worker 生成原版保真 PDF 并支持文本复制检索）以及演讲者备注查看。
+- **快捷交互与工作区效率增强**：全局 `Ctrl+F` 搜索上下循环跳转、`Ctrl+滚轮` / `Ctrl+=/-/0` 缩放、`localStorage` 模式偏好记忆、AI 切换文档时的双路 SSE 顶部提示横幅、项目文件夹抽屉、拖拽上传与系统默认软件打开/资源管理器定位。
+- **AI 读写与局部编辑工具**：模型可直接分页读取文档、生成 `.docx` / `.xlsx` 文件，或在保留原有样式、列宽、边框与格式的前提下精准替换 `.docx` 文本或局部修改 `.xlsx` 单元格与公式。
 
 ---
 
@@ -66,16 +68,19 @@
 | 工具名称 | 功能说明 |
 | :--- | :--- |
 | `office_link` | 校验本地 Office 文件并设为当前预览目标，返回可左键直开的 `sidecar://` 链接 |
-| `office_read` | 提取 `.docx`/`.doc`、`.xlsx`/`.xls`/`.csv`、`.pptx` 的结构化 Markdown 文本、表格与演讲者备注，并附带右侧预览链接 |
+| `office_read` | 提取 `.docx`/`.doc`、`.xlsx`/`.xls`/`.csv`（支持 `rowStart`/`rowLimit` 分页）、`.pptx` 的结构化 Markdown 文本、表格与演讲者备注，并附带右侧预览链接 |
 | `office_write_docx` | 将 Markdown 内容（标题、加粗/斜体、列表、表格）生成并保存为排版整洁的 `.docx` 文档 |
 | `office_edit_docx` | 在现有 `.docx` 正文、表格、页眉页脚中执行精确文本替换并保留原有格式 |
 | `office_write_xlsx` | 根据二维数组数据生成多工作表的 `.xlsx` 工作簿 |
+| `office_edit_xlsx` | 在现有 `.xlsx` 工作簿中精准修改指定单元格（值或公式）或追加新行，完整保留原表样式、边框、列宽与未改动公式 |
 
 ---
 
 ## 安装与卸载
 
-> 环境要求：Node.js `>= 22`（或已安装并启动过一次 Antigravity，安装器会自动探测客户端自带运行环境）。Windows 下如需使用 Word 原版保真 PDF 模式与 `.doc` 转换，需本机安装 Microsoft Word；未安装时会自动回退至纯 JS 渲染。
+> 环境要求：Node.js `>= 22`（或已安装并启动过一次 Antigravity，安装器会自动探测客户端自带运行环境）。Windows 下如需使用 Word / PowerPoint 原版保真 PDF 模式与 `.doc` 转换，需本机安装 Microsoft Office；未安装时会自动回退至纯 JS 渲染。
+
+> **直接下载最新安装包（v2.2.0）**：前往 [GitHub Releases 最新版本](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest) 下载 `antigravity-office-viewer.zip`（直链：[antigravity-office-viewer.zip](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest/download/antigravity-office-viewer.zip)）。覆盖升级时无需退出 Antigravity，直接重新运行对应平台的安装脚本即可安全就地替换并保留历史记录。
 
 ### 方式一：发给 Agent 自动安装（推荐）
 
@@ -125,7 +130,7 @@ flowchart LR
     MCP["MCP Server\noffice_read / link / write / edit"]
     SIDECAR["Sidecar HTTP + SSE 服务\n文件监听热刷新 · 工作区扫描"]
     UI["右侧 Web 预览面板\ndocx-preview · SheetJS · PDF.js"]
-    COM["Windows Word COM Worker\n(可选 · 原版保真 PDF / .doc)"]
+    COM["Windows Word / PPT COM Worker\n(可选 · 原版保真 PDF / .doc)"]
 
     CHAT <--> MCP
     CHAT <--> UI
@@ -182,6 +187,7 @@ office-viewer/
     ├── mcp-server.ts            # MCP Server（office_* 工具实现）
     ├── sidecar-server.ts        # Sidecar HTTP/SSE 服务
     ├── word-pdf-worker.ts       # 常驻 Word COM -> PDF 转换 Worker
+    ├── ppt-pdf-worker.ts        # 常驻 PowerPoint COM -> PDF 转换 Worker
     ├── win-helpers.ts           # 路径校验、状态持久化与系统对话框辅助
     ├── parsers/                 # docx / xlsx / pptx 解析与生成
     └── sidecar-ui/              # 右侧预览面板前端源码与 PDF.js 引擎
@@ -192,6 +198,14 @@ office-viewer/
 ---
 
 ## 更新日志
+
+### v2.2.0
+- **原版 PDF 可选中、可检索、刷新不丢进度**：为 `pdfjs-dist` 集成透明 `TextLayer` 支持划词复制与关键词检索，按单页比例预布局消除横竖混排页滚动抖动，刷新时保留当前滚动位置。
+- **PowerPoint 原版保真 PDF 模式**：新增常驻 `PptPdfWorker`（通过 PowerPoint COM `SaveAs(..., 32)` 导出并缓存，不关闭用户自有演示窗口），顶部切换为 `幻灯片` / `原版` / `大纲` 三态。
+- **全局 `Ctrl+F` 搜索与快捷缩放**：全模式支持 `Ctrl+F` 搜索与 `Enter`/`Shift+Enter`（及 `▲`/`▼`）循环跳转命中项；Word 与 PDF 模式支持 `Ctrl+滚轮` 与 `Ctrl+=/−/0` 缩放，记忆默认视图偏好，并在后台切换激活文件时通过双路 SSE 弹出顶部切换提示条。
+- **Excel 大表性能与实用能力升级**：新增工作簿 LRU 缓存、服务端 `q=` 全表筛选、增量追加渲染与跨分页合并单元格缝合（`spanId`）、冻结首行、数值右对齐、整行复制及一键复制 Markdown。
+- **MCP 工具扩展**：新增 `office_edit_xlsx`（无损样式的单元格/公式修改与追加行），并为 `office_read` 增加 `rowStart` / `rowLimit` 分页参数。
+- **稳定性与 Bug 修复**：修复 Windows 下「系统默认软件打开」与「资源管理器定位」无响应问题（改用 `ProcessStartInfo` + `-STA` + `WindowStyle=Normal` 并返回明确 Toast 提示）；修复拖拽上传 `.docx` 切纯文空白、`.doc` 并发打开双 Word COM 抢锁，以及 Windows 运行时就地覆盖升级的目录锁问题。
 
 ### v2.1.0
 - 新增跨平台统一安装与卸载器（`install.ps1` / `install.sh` / `uninstall.ps1` / `uninstall.sh`），自动检测 `Node.js >= 22` 或 Antigravity `agy-node`、构建产物并配置 Sidecar Node 路径。

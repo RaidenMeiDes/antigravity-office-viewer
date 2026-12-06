@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" width="72" height="72" alt="Office Viewer Logo" />
   <h1>Antigravity Office Viewer</h1>
   <p><strong>Antigravity Sidecar plugin for previewing, reading, and editing Office documents</strong></p>
-  <p>Left-click sidecar:// links in chat · Word / Excel / PowerPoint preview · Native Word PDF fidelity toggle · Project folder drawer · Live SSE reload</p>
+  <p>Left-click sidecar:// links in chat · Word / Excel / PowerPoint preview · Native Word/PPT PDF with TextLayer · Surgical Excel editing · Live SSE reload</p>
   <p>
     <a href="https://github.com/RaidenMeiDes/antigravity-office-viewer/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RaidenMeiDes/antigravity-office-viewer/ci.yml?label=CI" height="20" alt="CI" /></a>
     <a href="https://github.com/RaidenMeiDes/antigravity-office-viewer/releases"><img src="https://img.shields.io/github/v/release/RaidenMeiDes/antigravity-office-viewer?color=2563eb" height="20" alt="Release" /></a>
@@ -52,12 +52,14 @@
 
 - **One-click Sidecar preview from chat**: Emits clickable `sidecar://office-viewer/viewer/ui.html?path=...` pill links so left-clicking opens documents directly in Antigravity's right-hand pane instead of failing on `file:///`.
 - **Multi-format viewing & extraction**: Visual rendering and structured Markdown / table / speaker-notes extraction for `.docx`, `.doc`, `.xlsx`, `.xls`, `.csv`, and `.pptx`.
-- **Dual Word rendering engine**:
+- **Dual Word rendering engine & PDF TextLayer**:
   - **Fast web rendering**: Browser-side layout via `docx-preview` and `mammoth`, with a clean reading-mode toggle.
-  - **Native Word PDF fidelity**: On Windows, a persistent Microsoft Word COM worker converts documents to cached PDFs rendered via `pdfjs-dist` (with bundled CJK cmaps and standard fonts); automatically falls back to pure JS rendering when Word is unavailable.
-- **Excel / CSV & PowerPoint views**: Multi-sheet switching and paginated tables for spreadsheets; slide navigation with speaker notes for presentations.
-- **Workspace productivity**: Pinned/workspace folder drawer, recent files list, drag-and-drop parsing, native file picker, and SSE-powered live reload on file changes.
-- **AI read/write MCP tools**: Read documents, generate styled `.docx` and `.xlsx` files, or apply formatting-preserving text replacements in `.docx` paragraphs, tables, headers, and footers.
+  - **Native Word PDF fidelity**: On Windows, a persistent Microsoft Word COM worker converts documents to cached PDFs rendered via `pdfjs-dist` (with bundled CJK cmaps, standard fonts, and a selectable `TextLayer` for **copying and searching text**); automatically falls back to pure JS rendering when Word is unavailable.
+- **Upgraded Excel / CSV & native PowerPoint PDF views**:
+  - **Excel / CSV**: Multi-sheet switching, server-side workbook LRU cache & full-sheet `q=` filtering, incremental row appending with cross-page merge stitching, freeze header row, numeric alignment, row copy, and one-click Markdown export.
+  - **PowerPoint**: 3-way `Slide` / `Native PDF` / `Outline` toggle (powered on Windows by a persistent PowerPoint COM worker with selectable `TextLayer`) plus speaker notes.
+- **Shortcuts & workspace productivity**: Global `Ctrl+F` search with prev/next match cycling, `Ctrl+Wheel` / `Ctrl+=/−/0` zoom shortcuts, `localStorage` mode preferences, dual-SSE AI active-file switch banner, pinned/workspace folder drawer, recent files, drag-and-drop upload, and reliable OS open/reveal actions.
+- **AI read/write & surgical edit tools**: Read paginated documents, generate styled `.docx` and `.xlsx` files, or surgically update `.docx` text and `.xlsx` cells/formulas while preserving existing formatting.
 
 ---
 
@@ -66,16 +68,19 @@
 | Tool | Description |
 | :--- | :--- |
 | `office_link` | Validates a local Office file, sets it as the active preview target, and returns its clickable `sidecar://` link |
-| `office_read` | Extracts structured Markdown, tables, and speaker notes from `.docx`/`.doc`, `.xlsx`/`.xls`/`.csv`, or `.pptx`, plus its Sidecar preview link |
+| `office_read` | Extracts structured Markdown, tables (`rowStart`/`rowLimit` pagination for large sheets), and speaker notes from `.docx`/`.doc`, `.xlsx`/`.xls`/`.csv`, or `.pptx`, plus its Sidecar preview link |
 | `office_write_docx` | Generates a cleanly formatted `.docx` file from Markdown (headings, bold/italic, lists, tables) |
 | `office_edit_docx` | Performs exact text replacements across `.docx` body paragraphs, tables, headers, and footers while preserving formatting |
 | `office_write_xlsx` | Creates a multi-sheet `.xlsx` workbook from 2D row arrays |
+| `office_edit_xlsx` | Surgically updates specific `.xlsx` cells/formulas or appends rows while preserving styles, borders, column widths, and untouched formulas |
 
 ---
 
 ## Installation
 
-> Requirements: Node.js `>= 22` (or Antigravity installed and launched at least once; the installer auto-detects existing Node.js or Antigravity's bundled runtime). On Windows, Microsoft Word is optional and enables native-fidelity PDF conversion and `.doc` support.
+> Requirements: Node.js `>= 22` (or Antigravity installed and launched at least once; the installer auto-detects existing Node.js or Antigravity's bundled runtime). On Windows, Microsoft Office is optional and enables native-fidelity Word/PPT PDF conversion and `.doc` support.
+
+> **Direct Download (Latest Release — v2.2.0)**: Download `antigravity-office-viewer.zip` from [GitHub Releases](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest) (direct link: [antigravity-office-viewer.zip](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest/download/antigravity-office-viewer.zip)). Re-running `install.ps1` / `install.sh` upgrades cleanly in place even while Sidecar is running and preserves existing user data.
 
 ### Option 1: Ask an Agent to Install (Recommended)
 
@@ -125,7 +130,7 @@ flowchart LR
     MCP["MCP Server\noffice_read / link / write / edit"]
     SIDECAR["Sidecar HTTP + SSE Server\nLive reload · Workspace scanner"]
     UI["Sidecar Web Viewer\ndocx-preview · SheetJS · PDF.js"]
-    COM["Windows Word COM Worker\n(Optional · Native PDF / .doc)"]
+    COM["Windows Word / PPT COM Worker\n(Optional · Native PDF / .doc)"]
 
     CHAT <--> MCP
     CHAT <--> UI
@@ -182,6 +187,7 @@ office-viewer/
     ├── mcp-server.ts            # MCP Server (office_* tools)
     ├── sidecar-server.ts        # Sidecar HTTP/SSE server
     ├── word-pdf-worker.ts       # Persistent Word COM -> PDF worker
+    ├── ppt-pdf-worker.ts        # Persistent PowerPoint COM -> PDF worker
     ├── win-helpers.ts           # Path validation, stores, and OS dialog helpers
     ├── parsers/                 # docx / xlsx / pptx parsers & writers
     └── sidecar-ui/              # Sidecar web UI & PDF.js engine
@@ -192,6 +198,13 @@ office-viewer/
 ---
 
 ## Changelog
+
+### v2.2.0
+- **Selectable & searchable native PDF (`TextLayer`)**: Bundled `pdfjs-dist` `TextLayer` for text selection, copying, and search inside Word/PPT native PDF views, added per-page aspect-ratio shell sizing for mixed portrait/landscape layouts, and preserved scroll position across refreshes.
+- **Native PowerPoint PDF mode**: Added persistent `PptPdfWorker` (`SaveAs(..., 32)` via PowerPoint COM without closing user-owned PowerPoint windows) and a 3-way `Slide / Native PDF / Outline` toggle.
+- **Global `Ctrl+F` search & zoom shortcuts**: Added prev/next match navigation (`Enter`/`Shift+Enter` and `▲`/`▼`), `Ctrl+Wheel` and `Ctrl+=/−/0` zoom shortcuts, `localStorage` mode preferences, and a dual-SSE AI active-file switch banner.
+- **Excel performance & editing tools**: Added server-side workbook LRU caching, full-sheet `q=` filtering, incremental row appending with cross-page merge stitching (`spanId`), freeze header row toggle, row copy, Markdown export, `office_read` `rowStart`/`rowLimit` pagination, and new style-preserving `office_edit_xlsx` MCP tool.
+- **Bugfixes & reliability**: Fixed Windows external open & Explorer reveal (`ProcessStartInfo` with `-STA`, `WindowStyle=Normal`, and real error reporting + toast), fixed reading-mode blank state on dragged `.docx` files, prevented concurrent `.doc` Word COM lock races via debounced prewarm, and supported live in-place Windows upgrades (`install.mjs`).
 
 ### v2.1.0
 - Added cross-platform unified installer & uninstaller (`install.ps1`, `install.sh`, `uninstall.ps1`, `uninstall.sh`), auto-detecting `Node.js >= 22` or Antigravity `agy-node`, building `dist/`, and configuring the Sidecar Node executable path automatically.
