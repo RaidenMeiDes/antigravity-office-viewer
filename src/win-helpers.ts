@@ -587,60 +587,101 @@ export function openFileDialog(): Promise<string | null> {
 export function openExternal(
   filePath: string,
   action: 'open' | 'reveal' = 'open',
-): void {
+): Promise<void> {
   if (process.platform === 'win32') {
-    if (action === 'reveal') {
-      const child = spawn(
-        'powershell.exe',
-        [
-          '-NoProfile',
-          '-Command',
-          'Start-Process -FilePath explorer.exe -ArgumentList (\'/select,"\' + $env:OFFICE_TARGET_PATH.Replace(\'"\', \'""\') + \'"\')',
-        ],
+    const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+    const candidatePs = path.join(
+      sysRoot,
+      'System32',
+      'WindowsPowerShell',
+      'v1.0',
+      'powershell.exe',
+    );
+    const psExe = fs.existsSync(candidatePs) ? candidatePs : 'powershell.exe';
+
+    const script =
+      action === 'reveal'
+        ? `
+          $ErrorActionPreference = 'Stop'
+          $target = $env:OFFICE_TARGET_PATH
+          if (-not $target -or -not (Test-Path -LiteralPath $target)) { throw "文件不存在: $target" }
+          $sr = if ($env:SystemRoot) { $env:SystemRoot } else { 'C:\\Windows' }
+          $exp = Join-Path $sr 'explorer.exe'
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = $exp
+          $psi.Arguments = '/select,"' + $target.Replace('"', '') + '"'
+          $psi.UseShellExecute = $true
+          $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Normal
+          [void][System.Diagnostics.Process]::Start($psi)
+        `
+        : `
+          $ErrorActionPreference = 'Stop'
+          $target = $env:OFFICE_TARGET_PATH
+          if (-not $target -or -not (Test-Path -LiteralPath $target)) { throw "文件不存在: $target" }
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = $target
+          $psi.WorkingDirectory = [System.IO.Path]::GetDirectoryName($target)
+          $psi.UseShellExecute = $true
+          $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Normal
+          [void][System.Diagnostics.Process]::Start($psi)
+        `;
+
+    return new Promise<void>((resolve, reject) => {
+      execFile(
+        psExe,
+        ['-NoProfile', '-STA', '-Command', script],
         {
           env: { ...process.env, OFFICE_TARGET_PATH: filePath },
-          detached: true,
-          stdio: 'ignore',
+          encoding: 'utf8',
+          timeout: 10000,
           windowsHide: true,
         },
+        (err, _stdout, stderr) => {
+          if (err) {
+            const detail = (stderr || '').trim() || err.message;
+            reject(
+              new Error(
+                action === 'reveal'
+                  ? `定位文件失败: ${detail}`
+                  : `系统默认软件打开失败: ${detail}`,
+              ),
+            );
+            return;
+          }
+          resolve();
+        },
       );
-      child.on('error', () => {});
-      child.unref();
-      return;
-    }
-    const child = spawn(
-      'powershell.exe',
-      ['-NoProfile', '-Command', 'Invoke-Item -LiteralPath $env:OFFICE_TARGET_PATH'],
-      {
-        env: { ...process.env, OFFICE_TARGET_PATH: filePath },
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-      },
-    );
-    child.on('error', () => {});
-    child.unref();
-    return;
+    });
   }
 
-  if (process.platform === 'darwin') {
-    const args = action === 'reveal' ? ['-R', filePath] : [filePath];
-    const child = spawn('open', args, {
+  return new Promise<void>((resolve, reject) => {
+    const cmd = process.platform === 'darwin' ? 'open' : 'xdg-open';
+    const args =
+      process.platform === 'darwin'
+        ? action === 'reveal'
+          ? ['-R', filePath]
+          : [filePath]
+        : [action === 'reveal' ? path.dirname(filePath) : filePath];
+
+    const child = spawn(cmd, args, {
       detached: true,
       stdio: 'ignore',
     });
-    child.on('error', () => {});
+    let settled = false;
+    child.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
     child.unref();
-    return;
-  }
-
-  const target = action === 'reveal' ? path.dirname(filePath) : filePath;
-  const child = spawn('xdg-open', [target], {
-    detached: true,
-    stdio: 'ignore',
+    setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    }, 150);
   });
-  child.on('error', () => {});
-  child.unref();
 }
 
 const DOCX_MAGIC = Buffer.from([0x50, 0x4b]);

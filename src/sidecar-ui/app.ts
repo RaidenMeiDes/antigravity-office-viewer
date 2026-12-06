@@ -2,6 +2,7 @@ import { renderAsync } from 'docx-preview';
 
 interface PdfEngine {
   getDocument: (src: any) => { promise: Promise<any>; destroy?: () => void };
+  TextLayer?: any;
 }
 
 interface OfficeBootConfig {
@@ -10,6 +11,17 @@ interface OfficeBootConfig {
   initialSheet?: string;
   initialSlide?: number | null;
   pdfEngineSrc?: string;
+}
+
+interface ViewerPrefs {
+  wordEngine?: WordEngine;
+  pptEngine?: PptEngine;
+  excelFreezeHeader?: boolean;
+}
+
+interface PdfMatchEntry {
+  pageNum: number;
+  indexInPage: number;
 }
 
 declare global {
@@ -22,6 +34,26 @@ declare global {
       onWorkspaceChange?: (cb: (uris: string[]) => void) => () => void;
     };
   }
+}
+
+const PREFS_STORAGE_KEY = 'office-viewer:prefs';
+
+function loadPrefs(): ViewerPrefs {
+  try {
+    const raw = window.localStorage.getItem(PREFS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as ViewerPrefs) : {};
+  } catch {
+    return {};
+  }
+}
+
+function savePrefs(patch: Partial<ViewerPrefs>): void {
+  try {
+    const merged = { ...loadPrefs(), ...patch };
+    window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(merged));
+  } catch {}
 }
 
 function readBootConfig(): OfficeBootConfig {
@@ -97,6 +129,7 @@ interface FolderScanEntry {
 }
 
 type WordEngine = 'docx' | 'pdf' | 'reading';
+type PptEngine = 'slide' | 'pdf' | 'outline';
 
 interface ViewerState {
   token: string;
@@ -113,6 +146,7 @@ interface ViewerState {
   recent: RecentEntry[];
   drawerFilter: string;
   wordEngine: WordEngine;
+  pptEngine: PptEngine;
   wordZoom: number;
   readingZoom: number;
   wordZoomAuto: boolean;
@@ -120,10 +154,16 @@ interface ViewerState {
   readingCache: Map<string, { html: string; charCount: number }>;
   excelPayload: any | null;
   excelFilter: string;
+  excelFreezeHeader: boolean;
   pptPayload: any | null;
   pptSlideIdx: number;
   pptShowNotes: boolean;
-  pptOutlineMode: boolean;
+  searchQuery: string;
+  domMatches: HTMLElement[];
+  pdfMatches: PdfMatchEntry[];
+  pptMatchedSlides: number[];
+  searchActiveIdx: number;
+  pendingActivePath: string | null;
 }
 
 const MAX_READING_CACHE_ENTRIES = 8;
@@ -131,6 +171,7 @@ const MAX_RENDERED_PDF_CANVASES = 12;
 
 const urlParams = new URLSearchParams(window.location.search);
 const boot = readBootConfig();
+const initialPrefs = loadPrefs();
 
 const state: ViewerState = {
   token: boot.token || urlParams.get('token') || '',
@@ -146,7 +187,8 @@ const state: ViewerState = {
   folders: [],
   recent: [],
   drawerFilter: '',
-  wordEngine: 'docx',
+  wordEngine: initialPrefs.wordEngine || 'docx',
+  pptEngine: initialPrefs.pptEngine || 'slide',
   wordZoom: 1,
   readingZoom: 1,
   wordZoomAuto: true,
@@ -154,10 +196,16 @@ const state: ViewerState = {
   readingCache: new Map(),
   excelPayload: null,
   excelFilter: '',
+  excelFreezeHeader: initialPrefs.excelFreezeHeader !== false,
   pptPayload: null,
   pptSlideIdx: 0,
   pptShowNotes: false,
-  pptOutlineMode: false,
+  searchQuery: '',
+  domMatches: [],
+  pdfMatches: [],
+  pptMatchedSlides: [],
+  searchActiveIdx: -1,
+  pendingActivePath: null,
 };
 
 const nativeFetch = window.fetch.bind(window);
@@ -189,6 +237,7 @@ let loadSeq = 0;
 let eventSource: EventSource | null = null;
 let activePdfDoc: any = null;
 let activePdfTask: any = null;
+let activePdfPath: string | null = null;
 let pdfPageObserver: IntersectionObserver | null = null;
 let pdfResizeTimer: number | null = null;
 let pptResizeTimer: number | null = null;
@@ -196,7 +245,10 @@ let toastTimer: number | null = null;
 let searchDebounceTimer: number | null = null;
 let drawerSearchTimer: number | null = null;
 const activePdfRenderTasks = new Map<number, any>();
+const activePdfTextLayers = new Map<number, any>();
 const renderedPdfCanvasPages = new Map<number, HTMLElement>();
+const pdfPageTextCache = new Map<number, string>();
+const excelActiveMergeTds = new Map<string, HTMLTableCellElement>();
 
 window.addEventListener('error', (ev) => {
   const msg = ev?.message || '页面脚本运行错误';
@@ -210,18 +262,19 @@ window.addEventListener('error', (ev) => {
 const $ = <T extends HTMLElement>(id: string): T =>
   document.getElementById(id) as T;
 
+const elStage = $('stage');
 const elHomeView = $('home-view');
 const elLoadingView = $('loading-view');
 const elLoadingText = $('loading-text');
 const elErrorView = $('error-view');
 const elErrorMsg = $('error-msg');
 const elWordView = $('word-view');
-const elWordDocxWrap = $('word-docx-wrap');
 const elWordDocxContainer = $('word-docx-container');
 const elWordReading = $('word-reading-container');
-const elWordPdfWrap = $('word-pdf-wrap');
-const elWordPdfLoading = $('word-pdf-loading');
-const elWordPdfPages = $('word-pdf-pages');
+const elPdfView = $('pdf-view');
+const elPdfLoading = $('pdf-loading');
+const elPdfLoadingText = $('pdf-loading-text');
+const elPdfPages = $('pdf-pages');
 const elExcelView = $('excel-view');
 const elExcelTable = $('excel-table');
 const elExcelTabs = $('excel-tabs');
@@ -239,10 +292,15 @@ const elWatchDot = $('watch-dot');
 const elWordSeg = $('word-seg');
 const elExcelControls = $('excel-controls');
 const elPptControls = $('ppt-controls');
+const elPptNavControls = $('ppt-nav-controls');
 const elSearchToggle = $('btn-search-toggle');
 const elSearchBar = $('search-bar');
 const elSearchInput = $<HTMLInputElement>('doc-search-input');
 const elSearchHint = $('search-hint');
+const elSearchPrev = $('btn-search-prev');
+const elSearchNext = $('btn-search-next');
+const elActiveBanner = $('active-banner');
+const elActiveBannerText = $('active-banner-text');
 const elMoreMenu = $('more-menu');
 const elMenuZoomRow = $('menu-zoom-row');
 const elMenuReveal = $('menu-reveal');
@@ -390,6 +448,16 @@ function sanitizeHtml(dirtyHtml: string): string {
   return doc.body.innerHTML;
 }
 
+function arrayBufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
 function base64ToArrayBuffer(b64: string): ArrayBuffer {
   const binary = atob(b64);
   const bytes = new Uint8Array(binary.length);
@@ -410,8 +478,20 @@ function stripWrappingQuotes(input: string): string {
   return raw;
 }
 
+function isActivePdfMode(): boolean {
+  return (
+    (state.currentKind === 'word' && state.wordEngine === 'pdf') ||
+    (state.currentKind === 'ppt' && state.pptEngine === 'pdf')
+  );
+}
+
+function hideActiveBanner(): void {
+  state.pendingActivePath = null;
+  elActiveBanner.classList.add('hidden');
+}
+
 function showView(
-  view: 'home' | 'loading' | 'error' | 'word' | 'excel' | 'ppt',
+  view: 'home' | 'loading' | 'error' | 'word' | 'excel' | 'ppt' | 'pdf',
 ): void {
   elHomeView.classList.toggle('hidden', view !== 'home');
   elLoadingView.classList.toggle('hidden', view !== 'loading');
@@ -419,11 +499,22 @@ function showView(
   elWordView.classList.toggle('hidden', view !== 'word');
   elExcelView.classList.toggle('hidden', view !== 'excel');
   elPptView.classList.toggle('hidden', view !== 'ppt');
+  elPdfView.classList.toggle('hidden', view !== 'pdf');
 
-  const isDoc = view === 'word' || view === 'excel' || view === 'ppt';
-  elWordSeg.classList.toggle('hidden', view !== 'word');
-  elExcelControls.classList.toggle('hidden', view !== 'excel');
-  elPptControls.classList.toggle('hidden', view !== 'ppt');
+  const isDoc =
+    view === 'word' || view === 'excel' || view === 'ppt' || view === 'pdf';
+  elWordSeg.classList.toggle(
+    'hidden',
+    !(isDoc && state.currentKind === 'word'),
+  );
+  elExcelControls.classList.toggle(
+    'hidden',
+    !(isDoc && state.currentKind === 'excel'),
+  );
+  elPptControls.classList.toggle(
+    'hidden',
+    !(isDoc && state.currentKind === 'ppt'),
+  );
 
   const hasPath = Boolean(state.currentPath) && isDoc;
   elBtnRefresh.classList.toggle('hidden', !hasPath);
@@ -431,15 +522,22 @@ function showView(
   elWatchDot.classList.toggle('hidden', !hasPath);
   elMenuReveal.classList.toggle('hidden', !hasPath);
   elMenuWatch.classList.toggle('hidden', !hasPath);
-  elMenuZoomRow.classList.toggle('hidden', view !== 'word');
-  elSearchToggle.classList.toggle(
+  elMenuZoomRow.classList.toggle(
     'hidden',
-    !(view === 'excel' || (view === 'word' && state.wordEngine !== 'pdf')),
+    !(isDoc && (state.currentKind === 'word' || isActivePdfMode())),
   );
+  elSearchToggle.classList.toggle('hidden', !isDoc);
 
   if (!isDoc) {
     elSearchBar.classList.add('hidden');
   }
+  updateSearchNavButtons();
+}
+
+function updateSearchNavButtons(): void {
+  const isExcel = state.currentKind === 'excel';
+  elSearchPrev.classList.toggle('hidden', isExcel);
+  elSearchNext.classList.toggle('hidden', isExcel);
 }
 
 function updateWatchStatus(): void {
@@ -480,8 +578,13 @@ function toggleDrawer(open?: boolean): void {
 function returnHome(): void {
   loadSeq++;
   destroyPdfViewer();
+  hideActiveBanner();
   elMoreMenu.classList.add('hidden');
   elSearchBar.classList.add('hidden');
+  elSearchInput.value = '';
+  elSearchHint.textContent = '';
+  elWordDocxContainer.innerHTML = '';
+  elWordReading.innerHTML = '';
   state.currentPath = null;
   state.currentName = '';
   state.currentExt = '';
@@ -491,6 +594,11 @@ function returnHome(): void {
   state.wordBuffer = null;
   state.excelPayload = null;
   state.pptPayload = null;
+  state.searchQuery = '';
+  state.domMatches = [];
+  state.pdfMatches = [];
+  state.pptMatchedSlides = [];
+  state.searchActiveIdx = -1;
   state.isLoading = false;
   updateHeader();
   showView('home');
@@ -731,11 +839,21 @@ function connectEventStream(filePath: string | null): void {
   });
 
   es.addEventListener('active-changed', (ev: MessageEvent) => {
-    if (!state.autoWatch || state.currentPath) return;
+    if (!state.autoWatch) return;
     try {
       const active = JSON.parse(ev.data || '{}');
-      if (active?.path) {
+      if (!active?.path) return;
+      if (!state.currentPath) {
         void loadLocalFile(active.path);
+        return;
+      }
+      if (active.path.toLowerCase() !== state.currentPath.toLowerCase()) {
+        state.pendingActivePath = active.path;
+        const labelName =
+          active.name || active.path.split(/[/\\]/).pop() || active.path;
+        elActiveBannerText.textContent = `AI 刚打开/更新：${labelName}`;
+        elActiveBannerText.title = active.path;
+        elActiveBanner.classList.remove('hidden');
       }
     } catch {}
   });
@@ -752,7 +870,11 @@ function escapeHtml(text: string): string {
 
 const SKIP_HIGHLIGHT_TAGS = new Set(['STYLE', 'SCRIPT', 'NOSCRIPT', 'TEXTAREA']);
 
-function highlightTextInElement(root: HTMLElement, query: string): number {
+function highlightTextInElement(
+  root: HTMLElement,
+  query: string,
+  scrollFirst = false,
+): HTMLElement[] {
   root.querySelectorAll('mark.doc-hit').forEach((mark) => {
     const parent = mark.parentNode;
     if (parent) {
@@ -761,7 +883,7 @@ function highlightTextInElement(root: HTMLElement, query: string): number {
     }
   });
   const q = query.trim();
-  if (!q) return 0;
+  if (!q) return [];
 
   const qLower = q.toLowerCase();
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
@@ -784,7 +906,7 @@ function highlightTextInElement(root: HTMLElement, query: string): number {
     }
   }
 
-  let hits = 0;
+  const marks: HTMLElement[] = [];
   for (const textNode of nodes) {
     const val = textNode.nodeValue || '';
     const lower = val.toLowerCase();
@@ -797,70 +919,124 @@ function highlightTextInElement(root: HTMLElement, query: string): number {
       mark.className = 'doc-hit';
       mark.textContent = val.slice(pos, pos + q.length);
       frag.appendChild(mark);
-      hits++;
+      marks.push(mark);
       idx = pos + q.length;
       pos = lower.indexOf(qLower, idx);
     }
     if (idx < val.length) frag.appendChild(document.createTextNode(val.slice(idx)));
     textNode.parentNode?.replaceChild(frag, textNode);
   }
-  const firstHit = root.querySelector('mark.doc-hit');
-  firstHit?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  return hits;
+  if (scrollFirst && marks.length > 0) {
+    marks[0].classList.add('doc-hit-active');
+    marks[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+  return marks;
 }
 
-function applyWordZoom(): void {
-  if (state.wordEngine === 'docx') {
-    if (state.wordZoomAuto) {
-      const pageEl = elWordDocxContainer.querySelector('section.docx') as HTMLElement | null;
-      const availWidth = Math.max(240, elWordView.clientWidth - 28);
-      if (pageEl && pageEl.offsetWidth > 0) {
-        state.wordZoom = Math.max(
-          0.4,
-          Math.min(1, availWidth / pageEl.offsetWidth),
-        );
-      } else {
-        state.wordZoom = 1;
-      }
-    }
-    (elWordDocxContainer.style as any).zoom = String(state.wordZoom);
-    $('zoom-label').textContent = `${Math.round(state.wordZoom * 100)}%`;
-  } else if (state.wordEngine === 'reading') {
-    elWordReading.style.fontSize = `${Math.round(14 * state.readingZoom)}px`;
-    $('zoom-label').textContent = `${Math.round(state.readingZoom * 100)}%`;
-  } else if (state.wordEngine === 'pdf' && activePdfDoc) {
+function focusDomSearchMatch(index: number): void {
+  const total = state.domMatches.length;
+  if (total === 0) {
+    state.searchActiveIdx = -1;
+    elSearchHint.textContent = state.searchQuery.trim() ? '0 处' : '';
+    return;
+  }
+  const normalized = ((index % total) + total) % total;
+  state.domMatches.forEach((m, i) => {
+    m.classList.toggle('doc-hit-active', i === normalized);
+  });
+  state.searchActiveIdx = normalized;
+  const target = state.domMatches[normalized];
+  target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  elSearchHint.textContent = `${normalized + 1}/${total}`;
+}
+
+function applyActiveZoom(): void {
+  if (isActivePdfMode() && activePdfDoc) {
     if (pdfResizeTimer !== null) window.clearTimeout(pdfResizeTimer);
     pdfResizeTimer = window.setTimeout(() => {
       pdfResizeTimer = null;
-      void layoutAndRenderPdfPages();
-    }, 120);
+      void layoutAndRenderPdfPages(elPdfView.scrollTop);
+    }, 100);
     $('zoom-label').textContent = `${Math.round(state.wordZoom * 100)}%`;
-  } else {
-    $('zoom-label').textContent = `${Math.round(state.wordZoom * 100)}%`;
+    return;
+  }
+
+  if (state.currentKind === 'word') {
+    if (state.wordEngine === 'docx') {
+      if (state.wordZoomAuto) {
+        const pageEl = elWordDocxContainer.querySelector('section.docx') as HTMLElement | null;
+        const availWidth = Math.max(240, elWordView.clientWidth - 28);
+        if (pageEl && pageEl.offsetWidth > 0) {
+          state.wordZoom = Math.max(
+            0.4,
+            Math.min(1, availWidth / pageEl.offsetWidth),
+          );
+        } else {
+          state.wordZoom = 1;
+        }
+      }
+      (elWordDocxContainer.style as any).zoom = String(state.wordZoom);
+      $('zoom-label').textContent = `${Math.round(state.wordZoom * 100)}%`;
+    } else if (state.wordEngine === 'reading') {
+      elWordReading.style.fontSize = `${Math.round(14 * state.readingZoom)}px`;
+      $('zoom-label').textContent = `${Math.round(state.readingZoom * 100)}%`;
+    }
   }
 }
 
-const wordResizeObserver = new ResizeObserver(() => {
-  if (elWordView.classList.contains('hidden')) return;
-  if (state.wordEngine === 'docx' && state.wordZoomAuto) {
-    applyWordZoom();
-  } else if (state.wordEngine === 'pdf' && state.wordZoomAuto && activePdfDoc) {
-    applyWordZoom();
-  }
-});
-wordResizeObserver.observe(elWordView);
-
-const pptResizeObserver = new ResizeObserver(() => {
-  if (elPptView.classList.contains('hidden') || state.pptOutlineMode || !state.pptPayload) {
+function adjustZoom(direction: 'in' | 'out' | 'fit'): void {
+  if (isActivePdfMode()) {
+    if (direction === 'fit') {
+      state.wordZoomAuto = true;
+    } else {
+      state.wordZoomAuto = false;
+      const delta = direction === 'in' ? 0.1 : -0.1;
+      state.wordZoom = Math.max(0.4, Math.min(2, +(state.wordZoom + delta).toFixed(2)));
+    }
+    applyActiveZoom();
     return;
   }
-  if (pptResizeTimer !== null) window.clearTimeout(pptResizeTimer);
-  pptResizeTimer = window.setTimeout(() => {
-    pptResizeTimer = null;
-    renderCurrentSlide();
-  }, 80);
+  if (state.currentKind === 'word') {
+    if (state.wordEngine === 'reading') {
+      if (direction === 'fit') {
+        state.readingZoom = 1;
+      } else {
+        const delta = direction === 'in' ? 0.1 : -0.1;
+        state.readingZoom = Math.max(0.7, Math.min(2, +(state.readingZoom + delta).toFixed(2)));
+      }
+    } else {
+      if (direction === 'fit') {
+        state.wordZoomAuto = true;
+      } else {
+        state.wordZoomAuto = false;
+        const delta = direction === 'in' ? 0.1 : -0.1;
+        state.wordZoom = Math.max(0.4, Math.min(2, +(state.wordZoom + delta).toFixed(2)));
+      }
+    }
+    applyActiveZoom();
+  }
+}
+
+const stageResizeObserver = new ResizeObserver(() => {
+  if (!elWordView.classList.contains('hidden')) {
+    if (state.wordEngine === 'docx' && state.wordZoomAuto) {
+      applyActiveZoom();
+    }
+  } else if (!elPdfView.classList.contains('hidden')) {
+    if (state.wordZoomAuto && activePdfDoc) {
+      applyActiveZoom();
+    }
+  } else if (!elPptView.classList.contains('hidden')) {
+    if (state.pptEngine === 'slide' && state.pptPayload) {
+      if (pptResizeTimer !== null) window.clearTimeout(pptResizeTimer);
+      pptResizeTimer = window.setTimeout(() => {
+        pptResizeTimer = null;
+        renderCurrentSlide();
+      }, 80);
+    }
+  }
 });
-pptResizeObserver.observe(elPptView);
+stageResizeObserver.observe(elStage);
 
 function updateWordEngineButtons(): void {
   $('mode-docx').classList.toggle('active', state.wordEngine === 'docx');
@@ -869,10 +1045,27 @@ function updateWordEngineButtons(): void {
 
   const canPdf = Boolean(state.currentPath);
   ($('mode-pdf') as HTMLButtonElement).disabled = !canPdf;
-  elMenuZoomRow.classList.remove('hidden');
-  elSearchToggle.classList.toggle('hidden', state.wordEngine === 'pdf');
-  if (state.wordEngine === 'pdf') {
-    elSearchBar.classList.add('hidden');
+  updateSearchNavButtons();
+}
+
+function updatePptEngineButtons(): void {
+  $('ppt-mode-slide').classList.toggle('active', state.pptEngine === 'slide');
+  $('ppt-mode-pdf').classList.toggle('active', state.pptEngine === 'pdf');
+  $('ppt-mode-outline').classList.toggle('active', state.pptEngine === 'outline');
+
+  const canPdf = Boolean(state.currentPath);
+  ($('ppt-mode-pdf') as HTMLButtonElement).disabled = !canPdf;
+  elPptNavControls.classList.toggle('hidden', state.pptEngine !== 'slide');
+  updateSearchNavButtons();
+}
+
+function cancelPdfTextLayer(pageNum: number): void {
+  const tl = activePdfTextLayers.get(pageNum);
+  if (tl) {
+    try {
+      tl.cancel?.();
+    } catch {}
+    activePdfTextLayers.delete(pageNum);
   }
 }
 
@@ -884,6 +1077,10 @@ function evictPdfCanvas(pageNum: number, shell: HTMLElement): void {
     } catch {}
     activePdfRenderTasks.delete(pageNum);
   }
+  cancelPdfTextLayer(pageNum);
+  const tlEl = shell.querySelector('.textLayer');
+  if (tlEl) tlEl.remove();
+
   const canvas = shell.querySelector('canvas') as HTMLCanvasElement | null;
   if (canvas) {
     canvas.width = 0;
@@ -917,7 +1114,15 @@ function destroyPdfViewer(): void {
     } catch {}
   }
   activePdfRenderTasks.clear();
+  for (const tl of activePdfTextLayers.values()) {
+    try {
+      tl.cancel?.();
+    } catch {}
+  }
+  activePdfTextLayers.clear();
   renderedPdfCanvasPages.clear();
+  pdfPageTextCache.clear();
+  activePdfPath = null;
 
   if (pdfPageObserver) {
     pdfPageObserver.disconnect();
@@ -936,11 +1141,24 @@ function destroyPdfViewer(): void {
     } catch {}
     activePdfTask = null;
   }
-  elWordPdfPages.querySelectorAll('canvas').forEach((c) => {
+  elPdfPages.querySelectorAll('canvas').forEach((c) => {
     (c as HTMLCanvasElement).width = 0;
     (c as HTMLCanvasElement).height = 0;
   });
-  elWordPdfPages.innerHTML = '';
+  elPdfPages.innerHTML = '';
+}
+
+function highlightPdfShellMatches(shell: HTMLElement, pageNum: number): void {
+  const tlDiv = shell.querySelector('.textLayer') as HTMLElement | null;
+  if (!tlDiv) return;
+  const q = state.searchQuery.trim();
+  const marks = highlightTextInElement(tlDiv, q, false);
+  const activeEntry =
+    state.searchActiveIdx >= 0 ? state.pdfMatches[state.searchActiveIdx] : undefined;
+  if (activeEntry && activeEntry.pageNum === pageNum && marks.length > 0) {
+    const idx = Math.min(activeEntry.indexInPage, marks.length - 1);
+    marks[idx].classList.add('doc-hit-active');
+  }
 }
 
 async function renderPdfPageShell(
@@ -954,7 +1172,6 @@ async function renderPdfPageShell(
     return;
   }
 
-  // Cancel any in-flight render task for this page before starting a new one
   const prevTask = activePdfRenderTasks.get(pageNum);
   if (prevTask) {
     try {
@@ -962,6 +1179,7 @@ async function renderPdfPageShell(
     } catch {}
     activePdfRenderTasks.delete(pageNum);
   }
+  cancelPdfTextLayer(pageNum);
 
   shell.dataset.renderedWidth = widthKey;
 
@@ -973,6 +1191,12 @@ async function renderPdfPageShell(
   const cssWidth = Math.round(baseVp.width * cssScale);
   const cssHeight = Math.round(baseVp.height * cssScale);
 
+  const prevHeight = parseFloat(shell.style.height || '0') || 0;
+  if (prevHeight > 0 && Math.abs(prevHeight - cssHeight) > 2) {
+    if (shell.offsetTop + prevHeight < elPdfView.scrollTop) {
+      elPdfView.scrollTop += cssHeight - prevHeight;
+    }
+  }
   shell.style.width = `${cssWidth}px`;
   shell.style.height = `${cssHeight}px`;
 
@@ -995,9 +1219,47 @@ async function renderPdfPageShell(
   activePdfRenderTasks.set(pageNum, renderTask);
   try {
     await renderTask.promise;
-    if (activePdfDoc === pdfDoc) {
-      renderedPdfCanvasPages.set(pageNum, shell);
-      evictFarPdfCanvases(pageNum);
+    if (activePdfDoc !== pdfDoc || shell.dataset.renderedWidth !== widthKey) {
+      return;
+    }
+    renderedPdfCanvasPages.set(pageNum, shell);
+    evictFarPdfCanvases(pageNum);
+
+    const pdfEngine = window.__OFFICE_PDF_ENGINE__;
+    if (pdfEngine?.TextLayer) {
+      let tlDiv = shell.querySelector('.textLayer') as HTMLElement | null;
+      if (tlDiv) tlDiv.remove();
+      tlDiv = document.createElement('div');
+      tlDiv.className = 'textLayer';
+      tlDiv.style.setProperty('--total-scale-factor', String(cssScale));
+      tlDiv.style.setProperty('--scale-round-x', '1px');
+      tlDiv.style.setProperty('--scale-round-y', '1px');
+
+      const cssViewport = page.getViewport({ scale: cssScale });
+      const textLayer = new pdfEngine.TextLayer({
+        textContentSource: page.streamTextContent(),
+        container: tlDiv,
+        viewport: cssViewport,
+      });
+      // Explicit pixel fallback for Electron / Chrome versions without CSS round()
+      tlDiv.style.width = `${cssWidth}px`;
+      tlDiv.style.height = `${cssHeight}px`;
+      shell.appendChild(tlDiv);
+      activePdfTextLayers.set(pageNum, textLayer);
+
+      try {
+        await textLayer.render();
+        if (activePdfDoc === pdfDoc && shell.dataset.renderedWidth === widthKey) {
+          if (state.searchQuery.trim()) {
+            highlightPdfShellMatches(shell, pageNum);
+          }
+        }
+      } catch {}
+      finally {
+        if (activePdfTextLayers.get(pageNum) === textLayer) {
+          activePdfTextLayers.delete(pageNum);
+        }
+      }
     }
   } catch (err: any) {
     if (err?.name !== 'RenderingCancelledException') {
@@ -1010,58 +1272,81 @@ async function renderPdfPageShell(
   }
 }
 
-async function layoutAndRenderPdfPages(): Promise<void> {
+async function layoutAndRenderPdfPages(preserveScrollTop?: number): Promise<void> {
   const pdfDoc = activePdfDoc;
   if (!pdfDoc) return;
 
-  const baseAvail = Math.max(240, elWordView.clientWidth - 28);
+  const baseAvail = Math.max(240, elPdfView.clientWidth - 28);
   const firstPage = await pdfDoc.getPage(1);
   if (activePdfDoc !== pdfDoc) return;
   const firstVp = firstPage.getViewport({ scale: 1 });
 
   if (state.wordZoomAuto) {
-    state.wordZoom = Math.max(0.4, Math.min(1.5, baseAvail / firstVp.width));
+    state.wordZoom = Math.max(0.4, Math.min(2, baseAvail / firstVp.width));
     $('zoom-label').textContent = `${Math.round(state.wordZoom * 100)}%`;
   }
-  const targetWidth = Math.max(220, Math.round(firstVp.width * state.wordZoom));
 
   if (pdfPageObserver) {
     pdfPageObserver.disconnect();
     pdfPageObserver = null;
   }
 
-  // Cancel any in-flight page renders when relayouting
   for (const task of activePdfRenderTasks.values()) {
     try {
       task.cancel?.();
     } catch {}
   }
   activePdfRenderTasks.clear();
+  for (const tl of activePdfTextLayers.values()) {
+    try {
+      tl.cancel?.();
+    } catch {}
+  }
+  activePdfTextLayers.clear();
 
-  const shells = Array.from(elWordPdfPages.querySelectorAll('.pdf-page-shell')) as HTMLElement[];
+  let shells = Array.from(elPdfPages.querySelectorAll('.pdf-page-shell')) as HTMLElement[];
   if (shells.length === 0) {
+    let ratios: number[] = [];
+    if (pdfDoc.numPages <= 40) {
+      const pages = await Promise.all(
+        Array.from({ length: pdfDoc.numPages }, (_, idx) => pdfDoc.getPage(idx + 1)),
+      );
+      if (activePdfDoc !== pdfDoc) return;
+      ratios = pages.map((p) => {
+        const vp = p.getViewport({ scale: 1 });
+        return vp.width > 0 ? vp.height / vp.width : firstVp.height / firstVp.width;
+      });
+    } else {
+      const defRatio = firstVp.height / firstVp.width;
+      ratios = Array.from({ length: pdfDoc.numPages }, () => defRatio);
+    }
+
     for (let i = 1; i <= pdfDoc.numPages; i++) {
       const shell = document.createElement('div');
       shell.className = 'pdf-page-shell';
       shell.dataset.pageNum = String(i);
-      const ratio = firstVp.height / firstVp.width;
-      shell.style.width = `${targetWidth}px`;
-      shell.style.height = `${Math.round(targetWidth * ratio)}px`;
+      const ratio = ratios[i - 1] || firstVp.height / firstVp.width;
+      shell.dataset.aspectRatio = String(ratio);
 
       const badge = document.createElement('div');
       badge.className = 'pdf-page-badge';
       badge.textContent = `${i} / ${pdfDoc.numPages}`;
       shell.appendChild(badge);
-      elWordPdfPages.appendChild(shell);
+      elPdfPages.appendChild(shell);
       shells.push(shell);
     }
-  } else {
-    for (const shell of shells) {
-      delete shell.dataset.renderedWidth;
-      const ratio = firstVp.height / firstVp.width;
-      shell.style.width = `${targetWidth}px`;
-      shell.style.height = `${Math.round(targetWidth * ratio)}px`;
-    }
+  }
+
+  const targetWidth = Math.max(220, Math.round(firstVp.width * state.wordZoom));
+  for (const shell of shells) {
+    delete shell.dataset.renderedWidth;
+    const ratio = Number(shell.dataset.aspectRatio || firstVp.height / firstVp.width);
+    shell.style.width = `${targetWidth}px`;
+    shell.style.height = `${Math.round(targetWidth * ratio)}px`;
+  }
+
+  if (typeof preserveScrollTop === 'number' && preserveScrollTop > 0) {
+    elPdfView.scrollTop = preserveScrollTop;
   }
 
   pdfPageObserver = new IntersectionObserver(
@@ -1075,25 +1360,46 @@ async function layoutAndRenderPdfPages(): Promise<void> {
         }
       }
     },
-    { root: elWordPdfWrap, rootMargin: '400px 0px' },
+    { root: elPdfView, rootMargin: '400px 0px' },
   );
 
   for (const shell of shells) {
     pdfPageObserver.observe(shell);
   }
 
-  // Render first 2 pages eagerly
-  for (let i = 0; i < Math.min(2, shells.length); i++) {
+  // Eagerly render pages near the current (or restored) scroll position
+  const scrollTop = elPdfView.scrollTop;
+  let firstVisibleIdx = 0;
+  for (let i = 0; i < shells.length; i++) {
+    if (shells[i].offsetTop + shells[i].offsetHeight >= scrollTop) {
+      firstVisibleIdx = i;
+      break;
+    }
+  }
+  const endEager = Math.min(shells.length, firstVisibleIdx + 2);
+  for (let i = firstVisibleIdx; i < endEager; i++) {
     if (activePdfDoc !== pdfDoc) return;
     await renderPdfPageShell(pdfDoc, i + 1, shells[i], targetWidth);
   }
 }
 
-async function loadWordPdf(): Promise<void> {
-  if (!state.currentPath) return;
-  const targetPath = state.currentPath;
+async function loadPdfDocument(
+  targetPath: string,
+  kind: 'word' | 'ppt',
+  preserveScrollTop?: number,
+): Promise<void> {
   const seq = loadSeq;
-  elWordPdfLoading.classList.remove('hidden');
+  showView('pdf');
+  if (kind === 'word') {
+    updateWordEngineButtons();
+    elPdfLoadingText.textContent =
+      '正在用本机 Word 生成原版 PDF（首次约 1-2 秒，之后缓存秒开）…';
+  } else {
+    updatePptEngineButtons();
+    elPdfLoadingText.textContent =
+      '正在用本机 PowerPoint 生成原版 PDF（首次约 1-3 秒，之后缓存秒开）…';
+  }
+  elPdfLoading.classList.remove('hidden');
   destroyPdfViewer();
 
   try {
@@ -1103,7 +1409,11 @@ async function loadWordPdf(): Promise<void> {
         `/api/pdf?path=${encodeURIComponent(targetPath)}&v=${state.currentMtimeMs || Date.now()}`,
       ),
     ]);
-    if (seq !== loadSeq || state.currentPath !== targetPath || state.wordEngine !== 'pdf') {
+    if (
+      seq !== loadSeq ||
+      state.currentPath !== targetPath ||
+      !isActivePdfMode()
+    ) {
       return;
     }
 
@@ -1117,44 +1427,148 @@ async function loadWordPdf(): Promise<void> {
     });
     activePdfTask = loadingTask;
     const pdfDoc = await loadingTask.promise;
-    if (seq !== loadSeq || state.currentPath !== targetPath || state.wordEngine !== 'pdf') {
+    if (
+      seq !== loadSeq ||
+      state.currentPath !== targetPath ||
+      !isActivePdfMode()
+    ) {
       try {
         loadingTask.destroy?.();
       } catch {}
       return;
     }
     activePdfDoc = pdfDoc;
-    await layoutAndRenderPdfPages();
+    activePdfPath = targetPath;
+    await layoutAndRenderPdfPages(preserveScrollTop);
+    if (state.searchQuery.trim()) {
+      void runPdfSearch(state.searchQuery, true);
+    }
   } catch (err: any) {
-    if (seq === loadSeq && state.wordEngine === 'pdf') {
-      elWordPdfPages.innerHTML = `<div class="error-box" style="margin:24px auto;"><div class="error-title">Word 原版 PDF 渲染失败</div><div class="error-msg">${escapeHtml(err?.message || String(err))}</div></div>`;
+    if (seq === loadSeq && isActivePdfMode()) {
+      const label = kind === 'ppt' ? 'PPT 原版 PDF 渲染失败' : 'Word 原版 PDF 渲染失败';
+      elPdfPages.innerHTML = `<div class="error-box" style="margin:24px auto;"><div class="error-title">${label}</div><div class="error-msg">${escapeHtml(err?.message || String(err))}</div></div>`;
     }
   } finally {
     if (seq === loadSeq) {
-      elWordPdfLoading.classList.add('hidden');
+      elPdfLoading.classList.add('hidden');
     }
   }
 }
 
-async function renderWordView(): Promise<void> {
-  const seq = loadSeq;
-  showView('word');
-  updateWordEngineButtons();
+async function getPdfPageText(pdfDoc: any, pageNum: number): Promise<string> {
+  const cached = pdfPageTextCache.get(pageNum);
+  if (cached !== undefined) return cached;
+  const page = await pdfDoc.getPage(pageNum);
+  const content = await page.getTextContent();
+  const joined = (content.items || [])
+    .map((it: any) => (typeof it?.str === 'string' ? it.str : ''))
+    .join('');
+  pdfPageTextCache.set(pageNum, joined);
+  return joined;
+}
 
-  elWordView.classList.toggle('pdf-active', state.wordEngine === 'pdf');
-  elWordDocxWrap.classList.toggle('hidden', state.wordEngine !== 'docx');
-  elWordReading.classList.toggle('hidden', state.wordEngine !== 'reading');
-  elWordPdfWrap.classList.toggle('hidden', state.wordEngine !== 'pdf');
-
-  if (state.wordEngine === 'pdf') {
-    await loadWordPdf();
+async function runPdfSearch(query: string, preserveIdx = false): Promise<void> {
+  const pdfDoc = activePdfDoc;
+  state.searchQuery = query;
+  if (!pdfDoc || !query.trim()) {
+    state.pdfMatches = [];
+    state.searchActiveIdx = -1;
+    elSearchHint.textContent = '';
+    elPdfPages.querySelectorAll('.pdf-page-shell').forEach((shell) => {
+      const tlDiv = shell.querySelector('.textLayer') as HTMLElement | null;
+      if (tlDiv) highlightTextInElement(tlDiv, '', false);
+    });
     return;
   }
 
-  // Free PDF resources immediately when switching away from PDF mode
+  const qLower = query.trim().toLowerCase();
+  const docSnapshot = pdfDoc;
+  const matches: PdfMatchEntry[] = [];
+  for (let p = 1; p <= pdfDoc.numPages; p++) {
+    if (activePdfDoc !== docSnapshot) return;
+    const text = (await getPdfPageText(pdfDoc, p)).toLowerCase();
+    let idx = 0;
+    let occ = 0;
+    while ((idx = text.indexOf(qLower, idx)) !== -1) {
+      matches.push({ pageNum: p, indexInPage: occ });
+      occ++;
+      idx += qLower.length;
+    }
+  }
+  if (activePdfDoc !== docSnapshot) return;
+
+  state.pdfMatches = matches;
+  if (matches.length === 0) {
+    state.searchActiveIdx = -1;
+    elSearchHint.textContent = '0 处';
+    elPdfPages.querySelectorAll('.pdf-page-shell').forEach((shell) => {
+      const tlDiv = shell.querySelector('.textLayer') as HTMLElement | null;
+      if (tlDiv) highlightTextInElement(tlDiv, '', false);
+    });
+    return;
+  }
+
+  const targetIdx =
+    preserveIdx && state.searchActiveIdx >= 0
+      ? Math.min(state.searchActiveIdx, matches.length - 1)
+      : 0;
+  await focusPdfSearchMatch(targetIdx);
+}
+
+async function focusPdfSearchMatch(index: number): Promise<void> {
+  const pdfDoc = activePdfDoc;
+  const total = state.pdfMatches.length;
+  if (!pdfDoc || total === 0) return;
+
+  const normalized = ((index % total) + total) % total;
+  state.searchActiveIdx = normalized;
+  const hit = state.pdfMatches[normalized];
+  elSearchHint.textContent = `${normalized + 1}/${total} (P${hit.pageNum})`;
+
+  const shell = elPdfPages.querySelector(
+    `.pdf-page-shell[data-page-num="${hit.pageNum}"]`,
+  ) as HTMLElement | null;
+  if (!shell) return;
+
+  shell.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  const targetWidth = parseFloat(shell.style.width || '0') || 600;
+  await renderPdfPageShell(pdfDoc, hit.pageNum, shell, targetWidth);
+  if (activePdfDoc !== pdfDoc) return;
+
+  elPdfPages.querySelectorAll('.pdf-page-shell').forEach((s) => {
+    const p = Number((s as HTMLElement).dataset.pageNum || 0);
+    highlightPdfShellMatches(s as HTMLElement, p);
+  });
+
+  const activeMark = shell.querySelector(
+    '.textLayer mark.doc-hit-active',
+  ) as HTMLElement | null;
+  activeMark?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+async function renderWordView(): Promise<void> {
+  const seq = loadSeq;
+  if (state.wordEngine === 'pdf') {
+    if (!state.currentPath) {
+      state.wordEngine = 'docx';
+    } else {
+      await loadPdfDocument(state.currentPath, 'word');
+      return;
+    }
+  }
+
   destroyPdfViewer();
+  showView('word');
+  updateWordEngineButtons();
+
+  elWordDocxContainer.parentElement!.classList.toggle(
+    'hidden',
+    state.wordEngine !== 'docx',
+  );
+  elWordReading.classList.toggle('hidden', state.wordEngine !== 'reading');
 
   if (state.wordEngine === 'reading') {
+    elWordReading.innerHTML = '';
     if (state.currentPath) {
       const cacheKey = `${state.currentPath}|${state.currentMtimeMs || 0}`;
       let cached = getReadingCacheEntry(cacheKey);
@@ -1175,8 +1589,47 @@ async function renderWordView(): Promise<void> {
         }
       }
       elWordReading.innerHTML = sanitizeHtml(cached.html);
+    } else if (state.wordBuffer) {
+      const cacheKey = `upload|${state.currentName}|${state.wordBuffer.byteLength}`;
+      let cached = getReadingCacheEntry(cacheKey);
+      if (!cached) {
+        elWordReading.innerHTML = '<div class="empty-hint">正在提取纯净阅读文本…</div>';
+        try {
+          if (!state.uploadedFile) {
+            state.uploadedFile = {
+              name: state.currentName || 'upload.docx',
+              base64: arrayBufferToBase64(state.wordBuffer),
+            };
+          }
+          const res = await apiFetch('/api/upload', {
+            method: 'POST',
+            body: JSON.stringify({
+              name: state.uploadedFile.name,
+              base64: state.uploadedFile.base64,
+            }),
+          });
+          if (seq !== loadSeq || state.wordEngine !== 'reading') return;
+          cached = {
+            html: res.fallbackHtml || '<p>(文档内容为空)</p>',
+            charCount: res.charCount || 0,
+          };
+          setReadingCacheEntry(cacheKey, cached);
+        } catch (err: any) {
+          if (seq === loadSeq) {
+            elWordReading.innerHTML = `<div class="empty-hint">${escapeHtml(err?.message || '提取失败')}</div>`;
+          }
+          return;
+        }
+      }
+      elWordReading.innerHTML = sanitizeHtml(cached.html);
+    } else {
+      elWordReading.innerHTML = '<div class="empty-hint">(没有可提取的纯文本内容)</div>';
     }
-    applyWordZoom();
+    applyActiveZoom();
+    if (state.searchQuery.trim()) {
+      state.domMatches = highlightTextInElement(elWordReading, state.searchQuery, false);
+      focusDomSearchMatch(0);
+    }
     return;
   }
 
@@ -1209,7 +1662,15 @@ async function renderWordView(): Promise<void> {
           useBase64URL: true,
         });
         if (seq !== loadSeq) return;
-        applyWordZoom();
+        applyActiveZoom();
+        if (state.searchQuery.trim()) {
+          state.domMatches = highlightTextInElement(
+            elWordDocxContainer,
+            state.searchQuery,
+            false,
+          );
+          focusDomSearchMatch(0);
+        }
       } catch {
         if (seq !== loadSeq) return;
         state.wordEngine = 'reading';
@@ -1230,8 +1691,21 @@ function colIndexToLetter(index: number): string {
   return res;
 }
 
-// Single delegated click listener for copying Excel cell values
+// Single delegated click listener for copying Excel cell values or entire row
 elExcelTable.addEventListener('click', (e) => {
+  const rowNumTd = (e.target as HTMLElement | null)?.closest('td.row-num');
+  if (rowNumTd && elExcelTable.contains(rowNumTd)) {
+    const tr = rowNumTd.parentElement as HTMLTableRowElement | null;
+    const rowIdx = Number(tr?.dataset.rowIdx ?? -1);
+    const rowData = state.excelPayload?.rows?.[rowIdx];
+    if (Array.isArray(rowData)) {
+      const line = rowData.join('\t');
+      void navigator.clipboard?.writeText(line).catch(() => {});
+      showToast(`已复制第 ${rowNumTd.textContent || ''} 行`);
+    }
+    return;
+  }
+
   const td = (e.target as HTMLElement | null)?.closest('td:not(.row-num)');
   if (!td || !elExcelTable.contains(td)) return;
   const val = td.textContent || '';
@@ -1241,30 +1715,132 @@ elExcelTable.addEventListener('click', (e) => {
   }
 });
 
-function renderExcelPayload(payload: any): void {
-  state.excelPayload = payload;
-  showView('excel');
+const NUMERIC_CELL_RE = /^-?\d[\d,]*(\.\d+)?%?$/;
 
-  const filter = state.excelFilter.trim().toLowerCase();
-  const useMerges = !filter;
-
-  const mergeStart = new Map<string, { colspan: number; rowspan: number }>();
+function appendExcelRowsToTbody(
+  tbody: HTMLElement,
+  rows: string[][],
+  rowNumbers: number[] | undefined,
+  startGlobalRowIdx: number,
+  cols: number,
+  merges: any[],
+  useMerges: boolean,
+): void {
+  const mergeStart = new Map<string, { colspan: number; rowspan: number; spanId?: string }>();
   const skipCells = new Set<string>();
+
   if (useMerges) {
-    for (const m of payload.merges || []) {
-      const key = `${m.s.r}:${m.s.c}`;
-      mergeStart.set(key, {
+    for (const m of merges || []) {
+      const spanId = m.spanId ? String(m.spanId) : '';
+      const globalStartR = startGlobalRowIdx + m.s.r;
+      const globalEndR = startGlobalRowIdx + m.e.r;
+      const addedRowSpan = m.e.r - m.s.r + 1;
+
+      if (spanId && excelActiveMergeTds.has(spanId)) {
+        const existingTd = excelActiveMergeTds.get(spanId)!;
+        existingTd.rowSpan = (existingTd.rowSpan || 1) + addedRowSpan;
+        for (let r = globalStartR; r <= globalEndR; r++) {
+          for (let c = m.s.c; c <= m.e.c; c++) {
+            skipCells.add(`${r}:${c}`);
+          }
+        }
+        continue;
+      }
+
+      mergeStart.set(`${globalStartR}:${m.s.c}`, {
         colspan: m.e.c - m.s.c + 1,
-        rowspan: m.e.r - m.s.r + 1,
+        rowspan: addedRowSpan,
+        spanId,
       });
-      for (let r = m.s.r; r <= m.e.r; r++) {
+      for (let r = globalStartR; r <= globalEndR; r++) {
         for (let c = m.s.c; c <= m.e.c; c++) {
-          if (r !== m.s.r || c !== m.s.c) skipCells.add(`${r}:${c}`);
+          if (r !== globalStartR || c !== m.s.c) {
+            skipCells.add(`${r}:${c}`);
+          }
         }
       }
     }
   }
 
+  for (let localR = 0; localR < rows.length; localR++) {
+    const globalR = startGlobalRowIdx + localR;
+    const rowData: string[] = rows[localR];
+    const tr = document.createElement('tr');
+    tr.dataset.rowIdx = String(globalR);
+
+    const rowNum = document.createElement('td');
+    rowNum.className = 'row-num';
+    rowNum.title = '点击复制整行';
+    const displayNum =
+      Array.isArray(rowNumbers) && typeof rowNumbers[localR] === 'number'
+        ? rowNumbers[localR]
+        : globalR + 1;
+    rowNum.textContent = String(displayNum);
+    tr.appendChild(rowNum);
+
+    for (let c = 0; c < cols; c++) {
+      const key = `${globalR}:${c}`;
+      if (useMerges && skipCells.has(key)) continue;
+      const td = document.createElement('td');
+      const val = rowData[c] ?? '';
+      td.textContent = val;
+      td.title = val;
+      if (val && NUMERIC_CELL_RE.test(val.trim())) {
+        td.classList.add('num-cell');
+      }
+      if (useMerges) {
+        const merge = mergeStart.get(key);
+        if (merge) {
+          if (merge.colspan > 1) td.colSpan = merge.colspan;
+          if (merge.rowspan > 1) td.rowSpan = merge.rowspan;
+          if (merge.spanId) {
+            excelActiveMergeTds.set(merge.spanId, td);
+          }
+        }
+      }
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+}
+
+function updateExcelStatsAndMore(): void {
+  const p = state.excelPayload;
+  if (!p) return;
+  const loadedCount = p.rows.length;
+  const totalForPagination = p.filtered ? p.matchedRows ?? loadedCount : p.totalRows;
+  const loadedEnd = (p.offset || 0) + loadedCount;
+
+  if (p.filtered) {
+    $('excel-stats').textContent = `${p.activeSheet || ''} · 匹配 ${totalForPagination} 行 (显示 ${loadedCount})`;
+    if (elSearchBar && !elSearchBar.classList.contains('hidden')) {
+      elSearchHint.textContent = `${totalForPagination} 行`;
+    }
+  } else {
+    $('excel-stats').textContent = `${p.activeSheet || ''} · ${loadedCount}/${p.totalRows}`;
+    if (elSearchBar && !elSearchBar.classList.contains('hidden')) {
+      elSearchHint.textContent = '';
+    }
+  }
+
+  $('btn-excel-more').classList.toggle('hidden', loadedEnd >= totalForPagination);
+  elExcelTable.classList.toggle(
+    'freeze-header',
+    state.excelFreezeHeader && !p.filtered,
+  );
+  $('btn-excel-freeze').classList.toggle('active', state.excelFreezeHeader);
+}
+
+function renderExcelPayload(payload: any): void {
+  state.excelPayload = {
+    ...payload,
+    rows: payload.rows || [],
+    rowNumbers: payload.rowNumbers || undefined,
+  };
+  excelActiveMergeTds.clear();
+  showView('excel');
+
+  const useMerges = !payload.filtered;
   const cols = Math.max(1, payload.totalCols || 0);
 
   elExcelTable.innerHTML = '';
@@ -1284,49 +1860,18 @@ function renderExcelPayload(payload: any): void {
   elExcelTable.appendChild(thead);
 
   const tbody = document.createElement('tbody');
-  let visibleRows = 0;
-  for (let r = 0; r < payload.rows.length; r++) {
-    const rowData: string[] = payload.rows[r];
-    if (filter && !rowData.some((cell) => (cell || '').toLowerCase().includes(filter))) {
-      continue;
-    }
-    visibleRows++;
-    const tr = document.createElement('tr');
-    const rowNum = document.createElement('td');
-    rowNum.className = 'row-num';
-    rowNum.textContent = String((payload.offset || 0) + r + 1);
-    tr.appendChild(rowNum);
-
-    for (let c = 0; c < cols; c++) {
-      const key = `${r}:${c}`;
-      if (useMerges && skipCells.has(key)) continue;
-      const td = document.createElement('td');
-      const val = rowData[c] ?? '';
-      td.textContent = val;
-      td.title = val;
-      if (useMerges) {
-        const merge = mergeStart.get(key);
-        if (merge) {
-          if (merge.colspan > 1) td.colSpan = merge.colspan;
-          if (merge.rowspan > 1) td.rowSpan = merge.rowspan;
-        }
-      }
-      tr.appendChild(td);
-    }
-    tbody.appendChild(tr);
-  }
+  appendExcelRowsToTbody(
+    tbody,
+    state.excelPayload.rows,
+    state.excelPayload.rowNumbers,
+    0,
+    cols,
+    payload.merges || [],
+    useMerges,
+  );
   elExcelTable.appendChild(tbody);
 
-  const loadedCount = payload.rows.length;
-  const loadedEnd = (payload.offset || 0) + loadedCount;
-  const statsBase = `${payload.activeSheet || ''} · ${loadedCount}/${payload.totalRows}`;
-  $('excel-stats').textContent = filter
-    ? `${statsBase} (匹配 ${visibleRows})`
-    : statsBase;
-  $('btn-excel-more').classList.toggle(
-    'hidden',
-    loadedEnd >= payload.totalRows,
-  );
+  updateExcelStatsAndMore();
 
   elExcelTabs.innerHTML = '';
   for (const name of payload.sheetNames || []) {
@@ -1335,6 +1880,9 @@ function renderExcelPayload(payload: any): void {
     btn.className = `sheet-tab${name === payload.activeSheet ? ' active' : ''}`;
     btn.textContent = name;
     btn.addEventListener('click', () => {
+      state.excelFilter = '';
+      elSearchInput.value = '';
+      elSearchHint.textContent = '';
       if (state.currentPath) {
         void loadLocalFile(state.currentPath, name);
       } else if (state.uploadedFile) {
@@ -1345,11 +1893,49 @@ function renderExcelPayload(payload: any): void {
   }
 }
 
+async function fetchFilteredExcelPage(q: string): Promise<void> {
+  if (!state.excelPayload) return;
+  const sheet = state.excelPayload.activeSheet;
+  const seq = ++loadSeq;
+  try {
+    let data: any;
+    if (state.currentPath) {
+      const query = new URLSearchParams({
+        path: state.currentPath,
+        offset: '0',
+        limit: '300',
+      });
+      if (sheet) query.set('sheet', sheet);
+      if (q.trim()) query.set('q', q.trim());
+      data = await apiFetch(`/api/load?${query.toString()}`);
+    } else if (state.uploadedFile) {
+      data = await apiFetch('/api/upload', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: state.uploadedFile.name,
+          base64: state.uploadedFile.base64,
+          sheet,
+          offset: 0,
+          limit: 300,
+          q: q.trim() || undefined,
+        }),
+      });
+    } else {
+      return;
+    }
+    if (seq !== loadSeq) return;
+    renderExcelPayload(data);
+  } catch (err: any) {
+    if (seq === loadSeq) showToast(err?.message || '筛选工作表失败');
+  }
+}
+
 async function loadMoreExcelRows(): Promise<void> {
   const prev = state.excelPayload;
   if (!prev || state.isLoading) return;
   const nextOffset = (prev.offset || 0) + prev.rows.length;
-  if (nextOffset >= prev.totalRows) return;
+  const maxTotal = prev.filtered ? prev.matchedRows ?? prev.rows.length : prev.totalRows;
+  if (nextOffset >= maxTotal) return;
 
   const btnMore = $('btn-excel-more') as HTMLButtonElement;
   btnMore.disabled = true;
@@ -1362,6 +1948,7 @@ async function loadMoreExcelRows(): Promise<void> {
         limit: '300',
       });
       if (prev.activeSheet) query.set('sheet', prev.activeSheet);
+      if (state.excelFilter.trim()) query.set('q', state.excelFilter.trim());
       nextData = await apiFetch(`/api/load?${query.toString()}`);
     } else if (state.uploadedFile) {
       nextData = await apiFetch('/api/upload', {
@@ -1372,6 +1959,7 @@ async function loadMoreExcelRows(): Promise<void> {
           sheet: prev.activeSheet,
           offset: nextOffset,
           limit: 300,
+          q: state.excelFilter.trim() || undefined,
         }),
       });
     } else {
@@ -1386,21 +1974,36 @@ async function loadMoreExcelRows(): Promise<void> {
     }
 
     const rowBase = prev.rows.length;
-    const adjustedMerges = (nextData.merges || []).map((m: any) => ({
-      s: { r: m.s.r + rowBase, c: m.s.c },
-      e: { r: m.e.r + rowBase, c: m.e.c },
-    }));
-    const mergedPayload = {
+    const newRows: string[][] = nextData.rows || [];
+    const mergedRows = [...prev.rows, ...newRows];
+    const mergedRowNumbers =
+      Array.isArray(prev.rowNumbers) || Array.isArray(nextData.rowNumbers)
+        ? [...(prev.rowNumbers || []), ...(nextData.rowNumbers || [])]
+        : undefined;
+
+    const cols = Math.max(prev.totalCols || 0, nextData.totalCols || 0);
+    const tbody = elExcelTable.querySelector('tbody');
+    if (tbody) {
+      appendExcelRowsToTbody(
+        tbody,
+        newRows,
+        nextData.rowNumbers,
+        rowBase,
+        cols,
+        nextData.merges || [],
+        !prev.filtered,
+      );
+    }
+
+    state.excelPayload = {
       ...prev,
       totalRows: nextData.totalRows,
-      totalCols: Math.max(prev.totalCols || 0, nextData.totalCols || 0),
-      rows: [...prev.rows, ...(nextData.rows || [])],
-      merges: [...(prev.merges || []), ...adjustedMerges],
+      matchedRows: nextData.matchedRows ?? prev.matchedRows,
+      totalCols: cols,
+      rows: mergedRows,
+      rowNumbers: mergedRowNumbers,
     };
-    const scrollWrap = $('excel-grid-wrap');
-    const prevScrollTop = scrollWrap.scrollTop;
-    renderExcelPayload(mergedPayload);
-    scrollWrap.scrollTop = prevScrollTop;
+    updateExcelStatsAndMore();
   } catch (err: any) {
     showToast(err?.message || '加载更多行失败');
   } finally {
@@ -1430,6 +2033,7 @@ async function loadUploadedExcelSheet(
         sheet: sheetName,
         offset,
         limit: 300,
+        q: preserveFilter ? state.excelFilter.trim() || undefined : undefined,
       }),
     });
     if (seq !== loadSeq) return;
@@ -1447,14 +2051,16 @@ function renderCurrentSlide(): void {
   const payload = state.pptPayload;
   if (!payload || !payload.slides || payload.slides.length === 0) return;
 
+  const isOutline = state.pptEngine === 'outline';
   const total = payload.slides.length;
   state.pptSlideIdx = Math.max(0, Math.min(state.pptSlideIdx, total - 1));
   const slide = payload.slides[state.pptSlideIdx];
 
   $('ppt-counter').textContent = `${slide.index}/${total}`;
-  $('btn-ppt-view').textContent = state.pptOutlineMode ? '幻灯片' : '大纲';
-  elPptSlideMode.classList.toggle('hidden', state.pptOutlineMode);
-  elPptOutlineMode.classList.toggle('hidden', !state.pptOutlineMode);
+  $('btn-ppt-notes').classList.toggle('active', state.pptShowNotes);
+  elPptSlideMode.classList.toggle('hidden', isOutline);
+  elPptOutlineMode.classList.toggle('hidden', !isOutline);
+  updatePptEngineButtons();
 
   elPptCanvas.style.aspectRatio = String(payload.aspectRatio || 16 / 9);
   elPptCanvas.innerHTML = '';
@@ -1518,12 +2124,22 @@ function renderCurrentSlide(): void {
   elPptThumbs.querySelectorAll('.ppt-thumb').forEach((btn, idx) => {
     btn.classList.toggle('active', idx === state.pptSlideIdx);
   });
+
+  if (!isOutline && state.searchQuery.trim()) {
+    highlightTextInElement(elPptCanvas, state.searchQuery, false);
+    if (state.pptShowNotes) {
+      highlightTextInElement(elPptNotesText, state.searchQuery, false);
+    }
+  }
 }
 
 function renderPptPayload(payload: any, initialSlide?: number | null): void {
   state.pptPayload = payload;
-  state.pptSlideIdx = initialSlide ? Math.max(0, initialSlide - 1) : 0;
-  showView('ppt');
+  if (typeof initialSlide === 'number' && initialSlide > 0) {
+    state.pptSlideIdx = initialSlide - 1;
+  } else if (state.pptSlideIdx >= (payload.slides?.length || 0)) {
+    state.pptSlideIdx = 0;
+  }
 
   elPptThumbs.innerHTML = '';
   elPptOutlineMode.innerHTML = '';
@@ -1545,7 +2161,89 @@ function renderPptPayload(payload: any, initialSlide?: number | null): void {
     elPptOutlineMode.appendChild(card);
   }
 
+  showView('ppt');
   renderCurrentSlide();
+}
+
+async function renderPptView(): Promise<void> {
+  const seq = loadSeq;
+  if (state.pptEngine === 'pdf') {
+    if (!state.currentPath) {
+      state.pptEngine = 'slide';
+    } else {
+      await loadPdfDocument(state.currentPath, 'ppt');
+      return;
+    }
+  }
+
+  destroyPdfViewer();
+  if (!state.pptPayload && state.currentPath) {
+    elLoadingText.textContent = `正在解析幻灯片…`;
+    showView('loading');
+    try {
+      const data = await apiFetch(
+        `/api/load?path=${encodeURIComponent(state.currentPath)}`,
+      );
+      if (seq !== loadSeq) return;
+      renderPptPayload(data);
+    } catch (err: any) {
+      if (seq === loadSeq) {
+        elErrorMsg.textContent = err?.message || String(err);
+        elBtnErrExt.classList.toggle('hidden', !state.currentPath);
+        showView('error');
+      }
+      return;
+    }
+  } else if (state.pptPayload) {
+    showView('ppt');
+    renderCurrentSlide();
+  }
+
+  if (state.pptEngine === 'outline' && state.searchQuery.trim()) {
+    state.domMatches = highlightTextInElement(elPptOutlineMode, state.searchQuery, false);
+    focusDomSearchMatch(0);
+  } else if (state.pptEngine === 'slide' && state.searchQuery.trim()) {
+    applyPptSlideSearch(state.searchQuery);
+  }
+}
+
+function applyPptSlideSearch(query: string): void {
+  const q = query.trim().toLowerCase();
+  const slides = state.pptPayload?.slides || [];
+  if (!q || slides.length === 0) {
+    state.pptMatchedSlides = [];
+    state.searchActiveIdx = -1;
+    elSearchHint.textContent = '';
+    renderCurrentSlide();
+    return;
+  }
+  const hits: number[] = [];
+  for (let i = 0; i < slides.length; i++) {
+    const s = slides[i];
+    const hay = `${s.title || ''}\n${s.plainText || ''}\n${s.notes || ''}`.toLowerCase();
+    if (hay.includes(q)) hits.push(i);
+  }
+  state.pptMatchedSlides = hits;
+  if (hits.length === 0) {
+    state.searchActiveIdx = -1;
+    elSearchHint.textContent = '0 页';
+    renderCurrentSlide();
+    return;
+  }
+  state.searchActiveIdx = 0;
+  state.pptSlideIdx = hits[0];
+  renderCurrentSlide();
+  elSearchHint.textContent = `1/${hits.length} (第${hits[0] + 1}页)`;
+}
+
+function focusPptSlideMatch(index: number): void {
+  const total = state.pptMatchedSlides.length;
+  if (total === 0) return;
+  const normalized = ((index % total) + total) % total;
+  state.searchActiveIdx = normalized;
+  state.pptSlideIdx = state.pptMatchedSlides[normalized];
+  renderCurrentSlide();
+  elSearchHint.textContent = `${normalized + 1}/${total} (第${state.pptSlideIdx + 1}页)`;
 }
 
 async function loadLocalFile(
@@ -1565,15 +2263,29 @@ async function loadLocalFile(
   const wordScrollTop = options?.preserveScroll ? elWordView.scrollTop : 0;
   const excelScrollWrap = $('excel-grid-wrap');
   const excelScrollTop = options?.preserveScroll ? excelScrollWrap.scrollTop : 0;
+  const pdfScrollTop = options?.preserveScroll ? elPdfView.scrollTop : 0;
 
   state.uploadedFile = null;
+  hideActiveBanner();
 
   if (!sameFile) {
     destroyPdfViewer();
-    state.wordEngine = 'docx';
+    const latestPrefs = loadPrefs();
+    state.wordEngine = latestPrefs.wordEngine || 'docx';
+    state.pptEngine = latestPrefs.pptEngine || 'slide';
+    state.excelFreezeHeader = latestPrefs.excelFreezeHeader !== false;
     state.wordZoomAuto = true;
     state.wordBuffer = null;
+    state.pptPayload = null;
+    state.pptSlideIdx = 0;
     state.excelFilter = '';
+    state.searchQuery = '';
+    state.domMatches = [];
+    state.pdfMatches = [];
+    state.pptMatchedSlides = [];
+    state.searchActiveIdx = -1;
+    elWordDocxContainer.innerHTML = '';
+    elWordReading.innerHTML = '';
     elSearchInput.value = '';
     elSearchHint.textContent = '';
   }
@@ -1589,13 +2301,14 @@ async function loadLocalFile(
     const extMatch = cleanedPath.match(/(\.[^./\\]+)$/);
     const extLower = extMatch ? extMatch[1].toLowerCase() : '';
     const isLikelyWord = extLower === '.docx' || extLower === '.doc';
+    const isPptPdfPreferred = extLower === '.pptx' && state.pptEngine === 'pdf';
 
     if (isLikelyWord) {
-      // Fast parallel binary streaming for Word (.docx/.doc) — zero base64, zero upfront mammoth!
       const encoded = encodeURIComponent(cleanedPath);
+      const shouldPreloadRaw = state.wordEngine === 'docx';
       const [meta, rawBuf] = await Promise.all([
         apiFetch(`/api/meta?path=${encoded}`),
-        fetchBinary(`/api/raw?path=${encoded}`),
+        shouldPreloadRaw ? fetchBinary(`/api/raw?path=${encoded}`) : Promise.resolve(null),
       ]);
       if (seq !== loadSeq) return;
 
@@ -1604,11 +2317,28 @@ async function loadLocalFile(
       state.currentExt = meta.ext;
       state.currentKind = 'word';
       state.currentMtimeMs = meta.mtimeMs;
-      state.wordBuffer = rawBuf;
+      if (rawBuf) state.wordBuffer = rawBuf;
+      else if (sameFile && options?.preserveScroll) state.wordBuffer = null;
 
       updateHeader(meta.name, meta.ext);
       updateWatchStatus();
-      await renderWordView();
+      if (state.wordEngine === 'pdf') {
+        await loadPdfDocument(meta.path, 'word', options?.preserveScroll ? pdfScrollTop : undefined);
+      } else {
+        await renderWordView();
+      }
+    } else if (isPptPdfPreferred) {
+      const meta = await apiFetch(`/api/meta?path=${encodeURIComponent(cleanedPath)}`);
+      if (seq !== loadSeq) return;
+      state.currentPath = meta.path;
+      state.currentName = meta.name;
+      state.currentExt = meta.ext;
+      state.currentKind = 'ppt';
+      state.currentMtimeMs = meta.mtimeMs;
+      state.pptPayload = null;
+      updateHeader(meta.name, meta.ext);
+      updateWatchStatus();
+      await loadPdfDocument(meta.path, 'ppt', options?.preserveScroll ? pdfScrollTop : undefined);
     } else {
       const query = new URLSearchParams({
         path: cleanedPath,
@@ -1616,6 +2346,7 @@ async function loadLocalFile(
         limit: '300',
       });
       if (sheet) query.set('sheet', sheet);
+      if (state.excelFilter.trim()) query.set('q', state.excelFilter.trim());
       const data = await apiFetch(`/api/load?${query.toString()}`);
       if (seq !== loadSeq) return;
 
@@ -1648,6 +2379,7 @@ async function loadLocalFile(
       } else if (data.kind === 'ppt') {
         destroyPdfViewer();
         renderPptPayload(data, initialSlide);
+        await renderPptView();
       } else {
         throw new Error(`无法识别的文档类型: ${String(data.kind || 'unknown')}`);
       }
@@ -1679,15 +2411,20 @@ async function loadLocalFile(
 
 async function refreshCurrentDocument(silent = false): Promise<void> {
   if (!state.currentPath || state.isLoading) return;
-  if (state.currentKind === 'word' && state.wordEngine === 'pdf') {
-    // Invalidate cached docx buffer & reading cache so switching mode reloads fresh content
+  if (isActivePdfMode()) {
+    const savedScroll = elPdfView.scrollTop;
     state.wordBuffer = null;
+    state.pptPayload = null;
     const prefix = `${state.currentPath}|`;
     for (const key of Array.from(state.readingCache.keys())) {
       if (key.startsWith(prefix)) state.readingCache.delete(key);
     }
     state.currentMtimeMs = Date.now();
-    await loadWordPdf();
+    await loadPdfDocument(
+      state.currentPath,
+      state.currentKind === 'ppt' ? 'ppt' : 'word',
+      savedScroll,
+    );
     if (!silent) showToast('已刷新原版 PDF');
     return;
   }
@@ -1704,16 +2441,26 @@ async function refreshCurrentDocument(silent = false): Promise<void> {
 async function handleUploadedFile(file: File): Promise<void> {
   const seq = ++loadSeq;
   destroyPdfViewer();
+  hideActiveBanner();
   elLoadingText.textContent = `正在读取 ${file.name}…`;
   showView('loading');
+  elWordDocxContainer.innerHTML = '';
+  elWordReading.innerHTML = '';
   state.currentPath = null;
   state.currentName = file.name;
   state.currentExt = `.${file.name.split('.').pop()?.toLowerCase() || ''}`;
   state.wordEngine = 'docx';
+  state.pptEngine = 'slide';
   state.wordZoomAuto = true;
   state.wordBuffer = null;
   state.uploadedFile = null;
+  state.pptPayload = null;
   state.excelFilter = '';
+  state.searchQuery = '';
+  state.domMatches = [];
+  state.pdfMatches = [];
+  state.pptMatchedSlides = [];
+  state.searchActiveIdx = -1;
   elSearchInput.value = '';
   elSearchHint.textContent = '';
   state.isLoading = true;
@@ -1730,13 +2477,7 @@ async function handleUploadedFile(file: File): Promise<void> {
       return;
     }
 
-    const bytes = new Uint8Array(buf);
-    let binary = '';
-    const chunk = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunk) {
-      binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-    }
-    const base64 = btoa(binary);
+    const base64 = arrayBufferToBase64(buf);
     const data = await apiFetch('/api/upload', {
       method: 'POST',
       body: JSON.stringify({ name: file.name, base64 }),
@@ -1752,7 +2493,10 @@ async function handleUploadedFile(file: File): Promise<void> {
         state.wordEngine = 'reading';
       }
       if (data.fallbackHtml) {
-        elWordReading.innerHTML = sanitizeHtml(data.fallbackHtml);
+        setReadingCacheEntry(
+          `upload|${file.name}|${buf.byteLength}`,
+          { html: data.fallbackHtml, charCount: data.charCount || 0 },
+        );
       }
       await renderWordView();
     } else if (data.kind === 'excel') {
@@ -1760,6 +2504,7 @@ async function handleUploadedFile(file: File): Promise<void> {
       renderExcelPayload(data);
     } else if (data.kind === 'ppt') {
       renderPptPayload(data);
+      await renderPptView();
     }
   } catch (err: any) {
     if (seq === loadSeq) {
@@ -1853,15 +2598,30 @@ document.addEventListener('click', (e) => {
   }
 });
 
+async function triggerOpenExternal(action: 'open' | 'reveal'): Promise<void> {
+  if (!state.currentPath) {
+    showToast('临时上传文件不支持外部打开/定位');
+    return;
+  }
+  try {
+    await apiFetch('/api/open-external', {
+      method: 'POST',
+      body: JSON.stringify({ path: state.currentPath, action }),
+    });
+    showToast(
+      action === 'reveal' ? '已在资源管理器中定位' : '正在用系统默认软件打开…',
+    );
+  } catch (err: any) {
+    showToast(
+      err?.message || (action === 'reveal' ? '定位文件失败' : '外部打开失败'),
+    );
+  }
+}
+
 $('menu-browse').addEventListener('click', () => void triggerNativeBrowse());
 $('menu-reveal').addEventListener('click', () => {
   elMoreMenu.classList.add('hidden');
-  if (state.currentPath) {
-    void apiFetch('/api/open-external', {
-      method: 'POST',
-      body: JSON.stringify({ path: state.currentPath, action: 'reveal' }),
-    }).catch((err: any) => showToast(err?.message || '定位文件失败'));
-  }
+  void triggerOpenExternal('reveal');
 });
 $('menu-watch').addEventListener('click', () => {
   state.autoWatch = !state.autoWatch;
@@ -1871,14 +2631,69 @@ $('menu-watch').addEventListener('click', () => {
 $('menu-home').addEventListener('click', () => returnHome());
 
 elBtnRefresh.addEventListener('click', () => void refreshCurrentDocument(false));
-elBtnOpenExt.addEventListener('click', () => {
-  if (state.currentPath) {
-    void apiFetch('/api/open-external', {
-      method: 'POST',
-      body: JSON.stringify({ path: state.currentPath, action: 'open' }),
-    }).catch((err: any) => showToast(err?.message || '外部打开失败'));
+elBtnOpenExt.addEventListener('click', () => void triggerOpenExternal('open'));
+
+// Active-file switch banner
+$('btn-active-switch').addEventListener('click', () => {
+  const target = state.pendingActivePath;
+  hideActiveBanner();
+  if (target) {
+    void loadLocalFile(target);
   }
 });
+$('btn-active-dismiss').addEventListener('click', () => {
+  hideActiveBanner();
+});
+
+function executeSearchQuery(q: string): void {
+  state.searchQuery = q;
+  if (state.currentKind === 'excel') {
+    state.excelFilter = q;
+    void fetchFilteredExcelPage(q);
+    return;
+  }
+  if (isActivePdfMode()) {
+    void runPdfSearch(q);
+    return;
+  }
+  if (state.currentKind === 'word') {
+    const target =
+      state.wordEngine === 'reading' ? elWordReading : elWordDocxContainer;
+    state.domMatches = highlightTextInElement(target, q, false);
+    focusDomSearchMatch(0);
+    return;
+  }
+  if (state.currentKind === 'ppt') {
+    if (state.pptEngine === 'outline') {
+      state.domMatches = highlightTextInElement(elPptOutlineMode, q, false);
+      focusDomSearchMatch(0);
+    } else {
+      applyPptSlideSearch(q);
+    }
+  }
+}
+
+function stepSearchMatch(delta: number): void {
+  if (isActivePdfMode()) {
+    if (state.pdfMatches.length > 0) {
+      void focusPdfSearchMatch(state.searchActiveIdx + delta);
+    }
+    return;
+  }
+  if (state.currentKind === 'ppt' && state.pptEngine === 'slide') {
+    focusPptSlideMatch(state.searchActiveIdx + delta);
+    return;
+  }
+  focusDomSearchMatch(state.searchActiveIdx + delta);
+}
+
+function openSearchBar(): void {
+  if (!state.currentKind) return;
+  elSearchBar.classList.remove('hidden');
+  updateSearchNavButtons();
+  elSearchInput.focus();
+  elSearchInput.select();
+}
 
 function closeSearchBar(): void {
   if (searchDebounceTimer !== null) {
@@ -1888,39 +2703,62 @@ function closeSearchBar(): void {
   elSearchBar.classList.add('hidden');
   elSearchInput.value = '';
   elSearchHint.textContent = '';
+  state.searchQuery = '';
+  state.domMatches = [];
+  state.pdfMatches = [];
+  state.pptMatchedSlides = [];
+  state.searchActiveIdx = -1;
+
   if (state.currentKind === 'excel') {
+    const hadFilter = state.excelFilter.trim().length > 0;
     state.excelFilter = '';
-    if (state.excelPayload) renderExcelPayload(state.excelPayload);
+    if (hadFilter) void fetchFilteredExcelPage('');
+  } else if (isActivePdfMode()) {
+    void runPdfSearch('');
   } else if (state.currentKind === 'word') {
     highlightTextInElement(
       state.wordEngine === 'reading' ? elWordReading : elWordDocxContainer,
       '',
     );
+  } else if (state.currentKind === 'ppt') {
+    highlightTextInElement(elPptOutlineMode, '');
+    renderCurrentSlide();
   }
 }
 
 // Floating search bar
 elSearchToggle.addEventListener('click', () => {
-  const willShow = elSearchBar.classList.contains('hidden');
-  elSearchBar.classList.toggle('hidden', !willShow);
-  if (willShow) elSearchInput.focus();
+  if (elSearchBar.classList.contains('hidden')) {
+    openSearchBar();
+  } else {
+    closeSearchBar();
+  }
 });
 $('btn-search-close').addEventListener('click', () => closeSearchBar());
+elSearchPrev.addEventListener('click', () => stepSearchMatch(-1));
+elSearchNext.addEventListener('click', () => stepSearchMatch(1));
+
 elSearchInput.addEventListener('input', (e) => {
   const q = (e.target as HTMLInputElement).value;
   if (searchDebounceTimer !== null) window.clearTimeout(searchDebounceTimer);
+  const delay = state.currentKind === 'excel' ? 250 : 160;
   searchDebounceTimer = window.setTimeout(() => {
     searchDebounceTimer = null;
-    if (state.currentKind === 'excel') {
-      state.excelFilter = q;
-      if (state.excelPayload) renderExcelPayload(state.excelPayload);
+    executeSearchQuery(q);
+  }, delay);
+});
+
+elSearchInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    if (searchDebounceTimer !== null) {
+      window.clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+      executeSearchQuery(elSearchInput.value);
       return;
     }
-    const target =
-      state.wordEngine === 'reading' ? elWordReading : elWordDocxContainer;
-    const hits = highlightTextInElement(target, q);
-    elSearchHint.textContent = q.trim() ? `${hits} 处` : '';
-  }, 150);
+    stepSearchMatch(e.shiftKey ? -1 : 1);
+  }
 });
 
 // Home controls
@@ -1958,63 +2796,96 @@ document.addEventListener('drop', (e) => {
   if (file) void handleUploadedFile(file);
 });
 
-elBtnErrExt.addEventListener('click', () => {
-  if (state.currentPath) {
-    void apiFetch('/api/open-external', {
-      method: 'POST',
-      body: JSON.stringify({ path: state.currentPath, action: 'open' }),
-    }).catch((err: any) => showToast(err?.message || '外部打开失败'));
-  }
-});
+elBtnErrExt.addEventListener('click', () => void triggerOpenExternal('open'));
 $('btn-err-home').addEventListener('click', () => returnHome());
 
 // Word modes & zoom
 $('mode-docx').addEventListener('click', () => {
   state.wordEngine = 'docx';
+  savePrefs({ wordEngine: 'docx' });
   void renderWordView();
 });
 $('mode-pdf').addEventListener('click', () => {
   state.wordEngine = 'pdf';
+  savePrefs({ wordEngine: 'pdf' });
   void renderWordView();
 });
 $('mode-reading').addEventListener('click', () => {
   state.wordEngine = 'reading';
+  savePrefs({ wordEngine: 'reading' });
   void renderWordView();
 });
 
-$('btn-zoom-out').addEventListener('click', () => {
-  if (state.wordEngine === 'reading') {
-    state.readingZoom = Math.max(0.7, +(state.readingZoom - 0.1).toFixed(2));
-  } else {
-    state.wordZoomAuto = false;
-    state.wordZoom = Math.max(0.4, +(state.wordZoom - 0.1).toFixed(2));
-  }
-  applyWordZoom();
-});
-$('btn-zoom-fit').addEventListener('click', () => {
-  if (state.wordEngine === 'reading') {
-    state.readingZoom = 1;
-  } else {
-    state.wordZoomAuto = true;
-  }
-  applyWordZoom();
-});
-$('btn-zoom-in').addEventListener('click', () => {
-  if (state.wordEngine === 'reading') {
-    state.readingZoom = Math.min(2, +(state.readingZoom + 0.1).toFixed(2));
-  } else {
-    state.wordZoomAuto = false;
-    state.wordZoom = Math.min(2, +(state.wordZoom + 0.1).toFixed(2));
-  }
-  applyWordZoom();
-});
+$('btn-zoom-out').addEventListener('click', () => adjustZoom('out'));
+$('btn-zoom-fit').addEventListener('click', () => adjustZoom('fit'));
+$('btn-zoom-in').addEventListener('click', () => adjustZoom('in'));
 
-// Excel pagination (appends rows cleanly)
+// Ctrl + Wheel zoom in Word & PDF modes
+elStage.addEventListener(
+  'wheel',
+  (e) => {
+    if (!e.ctrlKey) return;
+    if (state.currentKind !== 'word' && !isActivePdfMode()) return;
+    e.preventDefault();
+    adjustZoom(e.deltaY < 0 ? 'in' : 'out');
+  },
+  { passive: false },
+);
+
+// Excel controls
 $('btn-excel-more').addEventListener('click', () => {
   void loadMoreExcelRows();
 });
+$('btn-excel-freeze').addEventListener('click', () => {
+  state.excelFreezeHeader = !state.excelFreezeHeader;
+  savePrefs({ excelFreezeHeader: state.excelFreezeHeader });
+  updateExcelStatsAndMore();
+});
+$('btn-excel-copy-md').addEventListener('click', () => {
+  const rows: string[][] = state.excelPayload?.rows || [];
+  if (rows.length === 0) {
+    showToast('当前工作表没有可复制数据');
+    return;
+  }
+  const maxRows = Math.min(rows.length, 500);
+  const cols = Math.max(1, state.excelPayload?.totalCols || rows[0].length || 1);
+  const fmt = (r: string[]) =>
+    `| ${Array.from({ length: cols }, (_, c) =>
+      String(r[c] ?? '')
+        .replace(/\|/g, '\\|')
+        .replace(/\r?\n/g, ' '),
+    ).join(' | ')} |`;
+  const lines: string[] = [
+    fmt(rows[0]),
+    `| ${Array.from({ length: cols }, () => '---').join(' | ')} |`,
+  ];
+  for (let i = 1; i < maxRows; i++) {
+    lines.push(fmt(rows[i]));
+  }
+  void navigator.clipboard?.writeText(lines.join('\n')).catch(() => {});
+  showToast(
+    rows.length > 500
+      ? `已复制前 500 行 Markdown 表格`
+      : `已复制 ${maxRows} 行 Markdown 表格`,
+  );
+});
 
 // PPT controls
+$('ppt-mode-slide').addEventListener('click', () => {
+  state.pptEngine = 'slide';
+  savePrefs({ pptEngine: 'slide' });
+  void renderPptView();
+});
+$('ppt-mode-pdf').addEventListener('click', () => {
+  state.pptEngine = 'pdf';
+  savePrefs({ pptEngine: 'pdf' });
+  void renderPptView();
+});
+$('ppt-mode-outline').addEventListener('click', () => {
+  state.pptEngine = 'outline';
+  savePrefs({ pptEngine: 'outline' });
+  void renderPptView();
+});
 $('btn-ppt-prev').addEventListener('click', () => {
   state.pptSlideIdx--;
   renderCurrentSlide();
@@ -2027,13 +2898,38 @@ $('btn-ppt-notes').addEventListener('click', () => {
   state.pptShowNotes = !state.pptShowNotes;
   renderCurrentSlide();
 });
-$('btn-ppt-view').addEventListener('click', () => {
-  state.pptOutlineMode = !state.pptOutlineMode;
-  renderCurrentSlide();
-});
 
-// Global keyboard shortcuts (Escape closes overlays; Left/Right navigates PPT)
+// Global keyboard shortcuts (Ctrl+F, Ctrl+Zoom, Esc, Left/Right PPT nav)
 document.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+    if (state.currentKind) {
+      e.preventDefault();
+      openSearchBar();
+    }
+    return;
+  }
+
+  if (
+    (e.ctrlKey || e.metaKey) &&
+    (state.currentKind === 'word' || isActivePdfMode())
+  ) {
+    if (e.key === '=' || e.key === '+') {
+      e.preventDefault();
+      adjustZoom('in');
+      return;
+    }
+    if (e.key === '-') {
+      e.preventDefault();
+      adjustZoom('out');
+      return;
+    }
+    if (e.key === '0') {
+      e.preventDefault();
+      adjustZoom('fit');
+      return;
+    }
+  }
+
   if (e.key === 'Escape') {
     if (!elDrawer.classList.contains('hidden')) {
       toggleDrawer(false);
@@ -2049,7 +2945,7 @@ document.addEventListener('keydown', (e) => {
     }
   }
 
-  if (elPptView.classList.contains('hidden')) return;
+  if (elPptView.classList.contains('hidden') || state.pptEngine !== 'slide') return;
   const target = e.target as HTMLElement | null;
   if (
     target &&

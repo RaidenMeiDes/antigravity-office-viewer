@@ -16,7 +16,8 @@ Antigravity's built-in `read_file` and `file:///` links cannot preview `.docx`, 
 ## Reading & Writing Tools
 
 - `office_link({ path })`: validates the Office file, records it as the active/recent preview file, and returns the exact clickable `sidecar://` Markdown link.
-- `office_read({ path, sheet?, slideRange?, maxChars? })`: extracts Markdown text, tables, and speaker notes from `.docx`, `.doc`, `.xlsx`, `.xls`, `.csv`, or `.pptx`, and returns the clickable `sidecar://` preview link.
+- `office_read({ path, sheet?, rowStart?, rowLimit?, slideRange?, maxChars? })`: extracts Markdown text, tables (supports `rowStart`/`rowLimit` pagination for large spreadsheets), and speaker notes from `.docx`, `.doc`, `.xlsx`, `.xls`, `.csv`, or `.pptx`, and returns the clickable `sidecar://` preview link.
 - `office_write_docx({ path, contentMarkdown, title? })`: generates a styled `.docx` from Markdown and returns its `sidecar://` link.
 - `office_edit_docx({ path, replacements, outputPath? })`: performs exact text replacements across paragraphs, tables, headers, and footers while preserving formatting, and returns its `sidecar://` link.
 - `office_write_xlsx({ path, sheets })`: creates an `.xlsx` workbook from `{ name, rows }[]` and returns its `sidecar://` link.
+- `office_edit_xlsx({ path, sheet?, updates?, appendRows?, outputPath? })`: surgically updates specific `.xlsx` cells/formulas or appends rows while preserving styles, column widths, and formatting, and returns its `sidecar://` link.

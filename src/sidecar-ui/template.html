@@ -27,29 +27,48 @@
 
           <div id="excel-controls" class="inline-controls hidden">
             <span id="excel-stats" class="meta-text"></span>
+            <button id="btn-excel-freeze" class="btn btn-sm btn-toggle active" type="button" title="冻结第 1 行作为表头">冻结首行</button>
+            <button id="btn-excel-copy-md" class="btn btn-sm" type="button" title="复制当前视图为 Markdown 表格">复制MD</button>
             <button id="btn-excel-more" class="btn btn-sm hidden" type="button">加载更多</button>
           </div>
 
           <div id="ppt-controls" class="inline-controls hidden">
-            <button id="btn-ppt-prev" class="icon-btn" type="button" title="上一页">◀</button>
-            <span id="ppt-counter" class="meta-text">1/1</span>
-            <button id="btn-ppt-next" class="icon-btn" type="button" title="下一页">▶</button>
-            <button id="btn-ppt-view" class="btn btn-sm" type="button">大纲</button>
-            <button id="btn-ppt-notes" class="btn btn-sm" type="button">备注</button>
+            <div id="ppt-seg" class="segmented" role="group" aria-label="PPT 视图模式">
+              <button id="ppt-mode-slide" class="seg-btn active" type="button" title="快速幻灯片预览">幻灯片</button>
+              <button id="ppt-mode-pdf" class="seg-btn" type="button" title="本机 PowerPoint 100% 原版保真 PDF">原版</button>
+              <button id="ppt-mode-outline" class="seg-btn" type="button" title="讲稿大纲模式">大纲</button>
+            </div>
+            <div id="ppt-nav-controls" class="inline-controls">
+              <button id="btn-ppt-prev" class="icon-btn" type="button" title="上一页">◀</button>
+              <span id="ppt-counter" class="meta-text">1/1</span>
+              <button id="btn-ppt-next" class="icon-btn" type="button" title="下一页">▶</button>
+              <button id="btn-ppt-notes" class="btn btn-sm btn-toggle" type="button">备注</button>
+            </div>
           </div>
 
-          <button id="btn-search-toggle" class="icon-btn hidden" type="button" title="搜索 / 筛选">🔍</button>
+          <button id="btn-search-toggle" class="icon-btn hidden" type="button" title="搜索 / 筛选 (Ctrl+F)">🔍</button>
           <button id="btn-refresh" class="icon-btn hidden" type="button" title="刷新当前文档">↻</button>
           <button id="btn-open-ext" class="icon-btn hidden" type="button" title="用系统默认软件打开">↗</button>
           <button id="btn-more" class="icon-btn" type="button" title="更多操作与缩放">⋯</button>
         </div>
       </header>
 
-      <!-- Slim floating search bar (toggled by 🔍) -->
+      <!-- Slim floating search bar (toggled by 🔍 or Ctrl+F) -->
       <div id="search-bar" class="search-bar hidden">
-        <input id="doc-search-input" type="search" class="search-input" placeholder="输入关键词搜索或筛选…" />
+        <input id="doc-search-input" type="search" class="search-input" placeholder="输入关键词搜索（Enter 下一个 / Shift+Enter 上一个）…" />
         <span id="search-hint" class="meta-text"></span>
-        <button id="btn-search-close" class="icon-btn" type="button" title="关闭搜索">✕</button>
+        <button id="btn-search-prev" class="icon-btn" type="button" title="上一处 (Shift+Enter)">▲</button>
+        <button id="btn-search-next" class="icon-btn" type="button" title="下一处 (Enter)">▼</button>
+        <button id="btn-search-close" class="icon-btn" type="button" title="关闭搜索 (Esc)">✕</button>
+      </div>
+
+      <!-- AI Active-File Update Banner -->
+      <div id="active-banner" class="active-banner hidden">
+        <span id="active-banner-text" class="active-banner-text"></span>
+        <div class="active-banner-actions">
+          <button id="btn-active-switch" class="btn btn-sm btn-primary" type="button">切换查看</button>
+          <button id="btn-active-dismiss" class="icon-btn" type="button" title="忽略">✕</button>
+        </div>
       </div>
 
       <!-- Compact More Menu Popover -->
@@ -57,10 +76,10 @@
         <div id="menu-zoom-row" class="menu-row hidden">
           <span class="menu-label">缩放</span>
           <div class="zoom-group">
-            <button id="btn-zoom-out" class="btn btn-sm" type="button">－</button>
-            <button id="btn-zoom-fit" class="btn btn-sm" type="button" title="自适应宽度">自适应</button>
+            <button id="btn-zoom-out" class="btn btn-sm" type="button" title="缩小 (Ctrl+-)">－</button>
+            <button id="btn-zoom-fit" class="btn btn-sm" type="button" title="自适应宽度 (Ctrl+0)">自适应</button>
             <span id="zoom-label" class="zoom-label">100%</span>
-            <button id="btn-zoom-in" class="btn btn-sm" type="button">＋</button>
+            <button id="btn-zoom-in" class="btn btn-sm" type="button" title="放大 (Ctrl+=)">＋</button>
           </div>
         </div>
         <button id="menu-browse" class="menu-item" type="button">📂 打开本地文件…</button>
@@ -118,13 +137,15 @@
             <div id="word-docx-container" class="word-docx-container"></div>
           </div>
           <article id="word-reading-container" class="word-reading-container hidden"></article>
-          <div id="word-pdf-wrap" class="word-pdf-wrap hidden">
-            <div id="word-pdf-loading" class="pdf-loading hidden">
-              <div class="spinner"></div>
-              <div>正在用本机 Word 生成原版 PDF（首次约 1-2 秒，之后缓存秒开）…</div>
-            </div>
-            <div id="word-pdf-pages" class="pdf-pages"></div>
+        </div>
+
+        <!-- Unified Native HiDPI PDF + TextLayer View (shared by Word & PPT 原版模式) -->
+        <div id="pdf-view" class="pdf-view hidden">
+          <div id="pdf-loading" class="pdf-loading hidden">
+            <div class="spinner"></div>
+            <div id="pdf-loading-text">正在生成原版 PDF…</div>
           </div>
+          <div id="pdf-pages" class="pdf-pages"></div>
         </div>
 
         <div id="excel-view" class="excel-view hidden">

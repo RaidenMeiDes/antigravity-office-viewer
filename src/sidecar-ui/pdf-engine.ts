@@ -6,4 +6,5 @@ import * as pdfjsWorker from 'pdfjs-dist/legacy/build/pdf.worker.mjs';
 
 (window as any).__OFFICE_PDF_ENGINE__ = {
   getDocument: pdfjsLib.getDocument,
+  TextLayer: pdfjsLib.TextLayer,
 };

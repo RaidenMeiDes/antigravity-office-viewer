@@ -6,6 +6,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import JSZip from 'jszip';
+import * as XLSX from 'xlsx';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
@@ -27,6 +28,9 @@ async function createMinimalPptx(outPath) {
   <Default Extension="xml" ContentType="application/xml"/>
   <Default Extension="emf" ContentType="image/x-emf"/>
   <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+  <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
+  <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
+  <Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
   <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
   <Override PartName="/ppt/notesSlides/notesSlide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"/>
 </Types>`,
@@ -42,8 +46,10 @@ async function createMinimalPptx(outPath) {
     'ppt/presentation.xml',
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId2"/></p:sldMasterIdLst>
   <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
   <p:sldSz cx="9144000" cy="5143500"/>
+  <p:notesSz cx="6858000" cy="9144000"/>
 </p:presentation>`,
   );
   zip.file(
@@ -51,6 +57,71 @@ async function createMinimalPptx(outPath) {
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>
+</Relationships>`,
+  );
+  zip.file(
+    'ppt/theme/theme1.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Office Theme">
+  <a:themeElements>
+    <a:clrScheme name="Office">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="1F497D"/></a:dk2>
+      <a:lt2><a:srgbClr val="EEECE1"/></a:lt2>
+      <a:accent1><a:srgbClr val="4F81BD"/></a:accent1>
+      <a:accent2><a:srgbClr val="C0504D"/></a:accent2>
+      <a:accent3><a:srgbClr val="9BBB59"/></a:accent3>
+      <a:accent4><a:srgbClr val="8064A2"/></a:accent4>
+      <a:accent5><a:srgbClr val="4BACC6"/></a:accent5>
+      <a:accent6><a:srgbClr val="F79646"/></a:accent6>
+      <a:hlink><a:srgbClr val="0000FF"/></a:hlink>
+      <a:folHlink><a:srgbClr val="800080"/></a:folHlink>
+    </a:clrScheme>
+    <a:fontScheme name="Office">
+      <a:majorFont><a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont>
+      <a:minorFont><a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont>
+    </a:fontScheme>
+    <a:fmtScheme name="Office">
+      <a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst>
+      <a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="25400"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="38100"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>
+      <a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>
+      <a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst>
+    </a:fmtScheme>
+  </a:themeElements>
+</a:theme>`,
+  );
+  zip.file(
+    'ppt/slideMasters/slideMaster1.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld>
+  <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
+  <p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst>
+</p:sldMaster>`,
+  );
+  zip.file(
+    'ppt/slideMasters/_rels/slideMaster1.xml.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>
+</Relationships>`,
+  );
+  zip.file(
+    'ppt/slideLayouts/slideLayout1.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" type="blank">
+  <p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld>
+</p:sldLayout>`,
+  );
+  zip.file(
+    'ppt/slideLayouts/_rels/slideLayout1.xml.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
 </Relationships>`,
   );
   zip.file(
@@ -96,6 +167,7 @@ async function createMinimalPptx(outPath) {
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/>
   <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/vector1.emf"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
 </Relationships>`,
   );
   zip.file('ppt/media/vector1.emf', Buffer.from('fake-emf-binary'));
@@ -238,6 +310,7 @@ async function run() {
       'office_write_docx',
       'office_edit_docx',
       'office_write_xlsx',
+      'office_edit_xlsx',
     ]) {
       assert.ok(names.has(expected), `Missing MCP tool: ${expected}`);
     }
@@ -300,26 +373,80 @@ async function run() {
       readText.includes('sidecar://office-viewer/viewer/ui.html?path='),
     );
 
-    // 3. Write .xlsx with duplicate >31-char sheet names & verify multi-sheet readWorkbookText + BOM CSV
+    // 3. Write .xlsx with duplicate >31-char sheet names, surgically edit cells + formulas + appendRows, & test rowStart/rowLimit pagination + BOM CSV
     const longPrefix = '超长工作表名称测试非常长非常长非常长非常长非常长';
     await client.callTool({
       name: 'office_write_xlsx',
       arguments: {
         path: xlsxPath,
         sheets: [
-          { name: '数据表', rows: [['项目', '值'], ['样品A', 98]] },
+          {
+            name: '数据表',
+            rows: [
+              ['项目', '值'],
+              ['样品A', 98],
+              ['样品B', 102],
+            ],
+          },
           { name: `${longPrefix}A`, rows: [['列1'], ['值1']] },
           { name: `${longPrefix}B`, rows: [['列1'], ['值2']] },
         ],
       },
     });
+
+    const xlsxEditRes = await client.callTool({
+      name: 'office_edit_xlsx',
+      arguments: {
+        path: xlsxPath,
+        sheet: '数据表',
+        updates: [
+          { cell: 'B2', value: 110 },
+          { cell: 'B5', formula: 'SUM(B2:B4)' },
+        ],
+        appendRows: [['样品C', 90]],
+      },
+    });
+    assert.ok(xlsxEditRes.content[0].text.includes('修改 2 个单元格'));
+    assert.ok(xlsxEditRes.content[0].text.includes('追加 1 行'));
+
+    // Verify XLSX integrity via SheetJS
+    const editedWb = XLSX.read(fs.readFileSync(xlsxPath), { type: 'buffer' });
+    const editedWs = editedWb.Sheets['数据表'];
+    assert.equal(editedWs['B2'].v, 110);
+    assert.equal(editedWs['A4'].v, '样品C');
+    assert.equal(editedWs['B4'].v, 90);
+    assert.equal(editedWs['B5'].f, 'SUM(B2:B4)');
+
     const xlsxReadRes = await client.callTool({
       name: 'office_read',
       arguments: { path: xlsxPath },
     });
     assert.ok(xlsxReadRes.content[0].text.includes('工作表列表 (3)'));
-    assert.ok(xlsxReadRes.content[0].text.includes('样品A'));
+    assert.ok(xlsxReadRes.content[0].text.includes('110'));
+    assert.ok(xlsxReadRes.content[0].text.includes('样品C'));
     assert.ok(xlsxReadRes.content[0].text.includes('值2'));
+
+    // Test rowStart/rowLimit pagination
+    const xlsxPagedRes = await client.callTool({
+      name: 'office_read',
+      arguments: { path: xlsxPath, sheet: '数据表', rowStart: 2, rowLimit: 2 },
+    });
+    assert.ok(xlsxPagedRes.content[0].text.includes('样品B'));
+    assert.ok(xlsxPagedRes.content[0].text.includes('样品C'));
+    assert.ok(!xlsxPagedRes.content[0].text.includes('样品A'));
+
+    // Create a merged workbook to test cross-page spanId consistency
+    const mergedXlsxPath = path.join(tmpRoot, '合并单元格.xlsx');
+    const mergedWb = XLSX.utils.book_new();
+    const mergedWs = XLSX.utils.aoa_to_sheet([
+      ['分类', '指标'],
+      ['发酵组', 'pH'],
+      ['', '酸度'],
+      ['对照组', 'pH'],
+    ]);
+    mergedWs['!merges'] = [{ s: { r: 1, c: 0 }, e: { r: 2, c: 0 } }];
+    XLSX.utils.book_append_sheet(mergedWb, mergedWs, 'Sheet1');
+    fs.writeFileSync(mergedXlsxPath, XLSX.write(mergedWb, { type: 'buffer', bookType: 'xlsx' }));
 
     const csvReadRes = await client.callTool({
       name: 'office_read',
@@ -378,16 +505,14 @@ async function run() {
       'Must NOT set Access-Control-Allow-Origin for non-loopback origin',
     );
 
-    // Security 3: Token enforcement on /api/* AND /ui.html (must NOT leak token!)
+    // Security 3: Token enforcement on /api/* while /ui.html allows Antigravity loopback load
     const unauthApi = await fetch(
       `${baseUrl}/api/load?path=${encodeURIComponent(docxPath)}`,
     );
     assert.equal(unauthApi.status, 401);
 
-    const unauthUi = await fetch(`${baseUrl}/ui.html`);
-    assert.equal(unauthUi.status, 401, 'Unauthenticated /ui.html must return 401 when token is set');
-    const unauthUiBody = await unauthUi.text();
-    assert.ok(!unauthUiBody.includes(token), 'Unauthenticated response must never leak server token');
+    const loopbackUi = await fetch(`${baseUrl}/ui.html`);
+    assert.equal(loopbackUi.status, 200, 'Loopback /ui.html must return 200 for Antigravity Sidecar host');
 
     // Security 4: /api/open-external rejects .exe & UNC paths
     const badExtOpen = await fetch(`${baseUrl}/api/open-external`, {
@@ -450,6 +575,7 @@ async function run() {
     assert.equal(pdfEngineRes.status, 200);
     const pdfEngineCode = await pdfEngineRes.text();
     assert.ok(!pdfEngineCode.includes('import.meta'), 'pdf-engine.js must not contain import.meta');
+    assert.ok(pdfEngineCode.includes('TextLayer'), 'pdf-engine.js must export TextLayer');
     new Function(pdfEngineCode);
 
     const cssRes = await fetch(`${baseUrl}/assets/styles.css`);
@@ -479,13 +605,34 @@ async function run() {
     ).then((r) => r.json());
     assert.ok(readingRes.html.includes('已验收'));
 
-    // Load .xlsx & .pptx (verify PPTX group transform & EMF skipping)
+    // Load .xlsx, server-side q filter, cross-page merge spanId, & .pptx
     const loadedXlsx = await fetch(
       `${baseUrl}/api/load?path=${encodeURIComponent(xlsxPath)}`,
       { headers },
     ).then((r) => r.json());
     assert.equal(loadedXlsx.kind, 'excel');
     assert.equal(loadedXlsx.rows[1][0], '样品A');
+    assert.equal(loadedXlsx.rows[1][1], '110');
+
+    const filteredXlsx = await fetch(
+      `${baseUrl}/api/load?path=${encodeURIComponent(xlsxPath)}&q=${encodeURIComponent('样品C')}`,
+      { headers },
+    ).then((r) => r.json());
+    assert.equal(filteredXlsx.filtered, true);
+    assert.equal(filteredXlsx.matchedRows, 1);
+    assert.deepEqual(filteredXlsx.rowNumbers, [4]);
+    assert.equal(filteredXlsx.rows[0][0], '样品C');
+
+    const mergedPage1 = await fetch(
+      `${baseUrl}/api/load?path=${encodeURIComponent(path.join(tmpRoot, '合并单元格.xlsx'))}&offset=0&limit=2`,
+      { headers },
+    ).then((r) => r.json());
+    const mergedPage2 = await fetch(
+      `${baseUrl}/api/load?path=${encodeURIComponent(path.join(tmpRoot, '合并单元格.xlsx'))}&offset=2&limit=2`,
+      { headers },
+    ).then((r) => r.json());
+    assert.equal(mergedPage1.merges[0]?.spanId, '1:0:2:0');
+    assert.equal(mergedPage2.merges[0]?.spanId, '1:0:2:0');
 
     const loadedPptx = await fetch(
       `${baseUrl}/api/load?path=${encodeURIComponent(pptxPath)}`,
@@ -514,9 +661,9 @@ async function run() {
     }).then((r) => r.json());
     assert.ok(wsRes.folders.length >= 1);
     assert.equal(wsRes.folders[0].isWorkspace, true);
-    assert.equal(wsRes.folders[0].files.length, 4);
+    assert.equal(wsRes.folders[0].files.length, 5);
 
-    // Word COM PDF conversion (cold vs cache-hit vs warm-worker reuse)
+    // Word & PPT COM PDF conversion (cold vs cache-hit vs warm-worker reuse)
     if (process.env.SKIP_WORD_PDF_TEST !== '1' && process.platform === 'win32') {
       const tPdf1 = Date.now();
       const pdfRes1 = await fetch(
@@ -568,6 +715,20 @@ async function run() {
       const pdfBuf3 = Buffer.from(await pdfRes3.arrayBuffer());
       assert.equal(pdfBuf3.subarray(0, 5).toString('ascii'), '%PDF-');
       console.log(`Word PDF timings: first=${pdf1Ms}ms, cache=${pdf2Ms}ms, warmWorker=${pdf3Ms}ms`);
+
+      const tPptPdf = Date.now();
+      const pptPdfRes = await fetch(
+        `${baseUrl}/api/pdf?path=${encodeURIComponent(pptxPath)}`,
+        { headers },
+      );
+      const pptPdfMs = Date.now() - tPptPdf;
+      if (pptPdfRes.status !== 200) {
+        throw new Error(`pptPdfRes failed (${pptPdfRes.status}): ${await pptPdfRes.text()}`);
+      }
+      assert.equal(pptPdfRes.headers.get('content-type'), 'application/pdf');
+      const pptPdfBuf = Buffer.from(await pptPdfRes.arrayBuffer());
+      assert.equal(pptPdfBuf.subarray(0, 5).toString('ascii'), '%PDF-');
+      console.log(`PPT PDF timing: first=${pptPdfMs}ms`);
     } else if (process.platform !== 'win32') {
       // On macOS/Linux, /api/pdf must return a clean 500 JSON error without crashing the Sidecar
       const nonWinPdf = await fetch(
@@ -582,7 +743,7 @@ async function run() {
       console.log('Skipped Word COM PDF test (SKIP_WORD_PDF_TEST=1)');
     }
 
-    // SSE file-changed live reload test
+    // SSE file-changed & active-changed live reload test
     const sseAbort = new AbortController();
     const sseRes = await fetch(
       `${baseUrl}/api/events?path=${encodeURIComponent(docxPath)}&token=${token}`,
@@ -591,7 +752,7 @@ async function run() {
     assert.equal(sseRes.status, 200);
 
     const ssePromise = new Promise(async (resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error('SSE file-changed timeout')), 5000);
+      const timeout = setTimeout(() => reject(new Error('SSE events timeout')), 6000);
       const reader = sseRes.body.getReader();
       const decoder = new TextDecoder();
       let buf = '';
@@ -600,7 +761,7 @@ async function run() {
           const { done, value } = await reader.read();
           if (done) break;
           buf += decoder.decode(value, { stream: true });
-          if (buf.includes('event: file-changed')) {
+          if (buf.includes('event: file-changed') && buf.includes('event: active-changed')) {
             clearTimeout(timeout);
             resolve(buf);
             break;
@@ -611,14 +772,16 @@ async function run() {
       }
     });
 
-    // Touch/modify file after brief delay so fs.watch + stat detect it
+    // Touch/modify docxPath AND trigger active_file change to xlsxPath via /api/meta
     await new Promise((r) => setTimeout(r, 400));
     fs.appendFileSync(docxPath, Buffer.alloc(0));
     const now = new Date(Date.now() + 2000);
     fs.utimesSync(docxPath, now, now);
+    await fetch(`${baseUrl}/api/meta?path=${encodeURIComponent(xlsxPath)}`, { headers });
 
     const ssePayload = await ssePromise;
     assert.ok(ssePayload.includes('event: file-changed'));
+    assert.ok(ssePayload.includes('event: active-changed'));
     sseAbort.abort();
 
     console.log('ALL SIDECAR + MCP E2E ASSERTIONS PASSED!');

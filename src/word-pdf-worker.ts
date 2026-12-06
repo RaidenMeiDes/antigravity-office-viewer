@@ -116,7 +116,7 @@ export class WordPdfWorker {
     const existing = this.inFlight.get(cachedPdf);
     if (existing) return existing;
 
-    const tmpDst = `${cachedPdf}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    const tmpDst = `${cachedPdf}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp.pdf`;
 
     const promise = new Promise<string>((resolve, reject) => {
       this.enqueue(

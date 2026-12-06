@@ -231,6 +231,13 @@ html, body {
   background: var(--accent);
 }
 
+.btn-toggle.active {
+  background: rgba(37, 99, 235, 0.14);
+  color: var(--accent);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+
 .meta-text {
   font-size: 11.5px;
   color: var(--fg-sec);
@@ -241,7 +248,7 @@ html, body {
 .search-bar {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   padding: 5px 10px;
   background: var(--bg-sec);
   border-bottom: 1px solid var(--border);
@@ -250,6 +257,7 @@ html, body {
 
 .search-input {
   flex: 1;
+  min-width: 100px;
   border: 1px solid var(--border);
   background: var(--bg);
   color: var(--fg);
@@ -261,6 +269,33 @@ html, body {
 
 .search-input:focus {
   border-color: var(--accent);
+}
+
+/* AI Active-File Update Banner */
+.active-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  background: rgba(37, 99, 235, 0.08);
+  border-bottom: 1px solid rgba(37, 99, 235, 0.28);
+  flex-shrink: 0;
+}
+
+.active-banner-text {
+  font-size: 12px;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.active-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
 /* More Popover Menu */
@@ -551,7 +586,7 @@ html, body {
   height: auto;
 }
 
-.word-pdf-wrap {
+.pdf-view {
   flex: 1;
   position: relative;
   display: flex;
@@ -590,12 +625,76 @@ html, body {
   background: #ffffff;
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14);
   flex-shrink: 0;
+  overflow: hidden;
 }
 
 .pdf-page-canvas {
   display: block;
   width: 100%;
   height: 100%;
+}
+
+/* PDF.js Selectable TextLayer */
+.textLayer {
+  color-scheme: only light;
+  position: absolute;
+  text-align: initial;
+  inset: 0;
+  overflow: clip;
+  opacity: 1;
+  line-height: 1;
+  letter-spacing: normal;
+  word-spacing: normal;
+  -webkit-text-size-adjust: none;
+  text-size-adjust: none;
+  transform-origin: 0 0;
+  z-index: 2;
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor, 1) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+
+.textLayer span,
+.textLayer br {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.textLayer > :not(.markedContent),
+.textLayer .markedContent span:not(.markedContent) {
+  z-index: 1;
+  --font-height: 0;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  --scale-x: 1;
+  --rotate: 0deg;
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+
+.textLayer .markedContent {
+  display: contents;
+}
+
+.textLayer ::selection {
+  background: rgba(37, 99, 235, 0.28);
+  color: transparent;
+}
+
+.textLayer br::selection {
+  background: transparent;
+}
+
+.textLayer .endOfContent {
+  display: block;
+  position: absolute;
+  inset: 100% 0 0;
+  z-index: 0;
+  cursor: default;
+  user-select: none;
 }
 
 .pdf-page-badge {
@@ -608,6 +707,7 @@ html, body {
   background: rgba(15, 23, 42, 0.55);
   color: #ffffff;
   pointer-events: none;
+  z-index: 3;
 }
 
 mark.doc-hit {
@@ -615,6 +715,25 @@ mark.doc-hit {
   color: #111827;
   padding: 0 2px;
   border-radius: 2px;
+}
+
+mark.doc-hit.doc-hit-active {
+  background: #fb923c;
+  color: #111827;
+  outline: 1.5px solid #ea580c;
+}
+
+.textLayer mark.doc-hit {
+  color: transparent;
+  background: rgba(253, 224, 71, 0.48);
+  padding: 0;
+  border-radius: 2px;
+}
+
+.textLayer mark.doc-hit.doc-hit-active {
+  color: transparent;
+  background: rgba(251, 146, 60, 0.65);
+  outline: 1.5px solid #ea580c;
 }
 
 /* Excel View */
@@ -652,6 +771,8 @@ mark.doc-hit {
   position: sticky;
   top: 0;
   z-index: 2;
+  height: 26px;
+  padding: 0 8px;
   background: var(--bg-sec);
   color: var(--fg-sec);
   font-weight: 600;
@@ -674,7 +795,31 @@ mark.doc-hit {
   z-index: 3;
 }
 
-.excel-table tbody td:hover {
+.excel-table tbody td.row-num:hover {
+  outline: none;
+  cursor: pointer;
+  color: var(--accent);
+}
+
+.excel-table tbody td.num-cell {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.excel-table.freeze-header tbody tr:first-child td {
+  position: sticky;
+  top: 26px;
+  z-index: 2;
+  background: var(--bg-sec);
+  font-weight: 600;
+  border-bottom: 2px solid var(--border);
+}
+
+.excel-table.freeze-header tbody tr:first-child td.row-num {
+  z-index: 3;
+}
+
+.excel-table tbody td:not(.row-num):hover {
   outline: 1px solid var(--accent);
   cursor: pointer;
 }

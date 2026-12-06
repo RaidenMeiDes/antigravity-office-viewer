@@ -15,7 +15,11 @@ import {
   readDocxText,
   writeDocxFromMarkdown,
 } from './parsers/docx.js';
-import { readWorkbookText, writeWorkbook } from './parsers/xlsx.js';
+import {
+  editWorkbookCells,
+  readWorkbookText,
+  writeWorkbook,
+} from './parsers/xlsx.js';
 import { readPptxText } from './parsers/pptx.js';
 
 declare const PACKAGE_VERSION: string;
@@ -80,6 +84,19 @@ async function main(): Promise<void> {
       inputSchema: {
         path: z.string().describe('本地 Office 文件路径'),
         sheet: z.string().optional().describe('仅读取指定 Excel 工作表名称'),
+        rowStart: z
+          .number()
+          .int()
+          .min(0)
+          .optional()
+          .describe('Excel/CSV 起始行号（0-based，默认 0）'),
+        rowLimit: z
+          .number()
+          .int()
+          .min(1)
+          .max(2000)
+          .optional()
+          .describe('Excel/CSV 单次最多读取行数（默认 250，最大 2000）'),
         slideRange: z
           .string()
           .optional()
@@ -92,7 +109,7 @@ async function main(): Promise<void> {
           .describe('返回文本最大字符数，默认 40000'),
       },
     },
-    async ({ path: inputPath, sheet, slideRange, maxChars }) => {
+    async ({ path: inputPath, sheet, rowStart, rowLimit, slideRange, maxChars }) => {
       const { file, link } = trackAndLink(inputPath);
       const limit = maxChars ?? 40000;
 
@@ -108,7 +125,13 @@ async function main(): Promise<void> {
         };
       }
       if (file.ext === '.xlsx' || file.ext === '.xls' || file.ext === '.csv') {
-        const res = readWorkbookText(file.path, sheet, 250, limit);
+        const res = readWorkbookText(
+          file.path,
+          sheet,
+          rowLimit ?? 250,
+          limit,
+          rowStart ?? 0,
+        );
         return {
           content: [
             {
@@ -238,6 +261,76 @@ async function main(): Promise<void> {
           {
             type: 'text',
             text: `已生成 Excel 工作簿: ${res.path} (共 ${res.sheetCount} 个工作表, ${res.bytes} 字节)\n右侧预览链接: ${link.markdown}`,
+          },
+        ],
+      };
+    },
+  );
+
+  // 6. Surgically edit existing .xlsx cells / formulas / append rows while preserving formatting
+  server.registerTool(
+    'office_edit_xlsx',
+    {
+      title: '局部修改 Excel (.xlsx) 单元格',
+      description:
+        '在现有 .xlsx 工作簿中精准修改指定单元格（值或公式）或追加新行，完整保留原表样式、边框、列宽与未改动公式，并返回可左键直开的右侧预览链接。',
+      inputSchema: {
+        path: z.string().describe('源 .xlsx 文件路径'),
+        sheet: z.string().optional().describe('目标工作表名称（不传则使用首个工作表）'),
+        updates: z
+          .array(
+            z.object({
+              cell: z.string().min(2).describe('单元格坐标，如 A1、C5'),
+              value: z
+                .union([z.string(), z.number(), z.boolean(), z.null()])
+                .optional()
+                .describe('写入的值（传 null/空字符串可清空）'),
+              formula: z
+                .string()
+                .optional()
+                .describe('可选 Excel 公式，如 SUM(B2:B10)（无需带前导 =）'),
+            }),
+          )
+          .optional()
+          .describe('指定单元格更新列表'),
+        appendRows: z
+          .array(
+            z.array(z.union([z.string(), z.number(), z.boolean(), z.null()])),
+          )
+          .optional()
+          .describe('在工作表末尾追加的行数据（自动继承末行同列样式）'),
+        outputPath: z
+          .string()
+          .optional()
+          .describe('另存为路径（不传则覆盖原文件）'),
+      },
+    },
+    async ({ path: srcPath, sheet, updates, appendRows, outputPath }) => {
+      const file = resolveLocalPath(srcPath);
+      if (file.ext !== '.xlsx') {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: 'office_edit_xlsx 仅支持 .xlsx 文件' }],
+        };
+      }
+      if ((!updates || updates.length === 0) && (!appendRows || appendRows.length === 0)) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: 'updates 和 appendRows 不能同时为空' }],
+        };
+      }
+      const res = await editWorkbookCells(file.path, {
+        sheet,
+        updates,
+        appendRows,
+        outputPath,
+      });
+      const { link } = trackAndLink(res.outputPath);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `已更新 Excel 工作簿: ${res.outputPath}（工作表 "${res.sheet}"：修改 ${res.updatedCells} 个单元格，追加 ${res.appendedRows} 行，${res.bytes} 字节）\n右侧预览链接: ${link.markdown}`,
           },
         ],
       };

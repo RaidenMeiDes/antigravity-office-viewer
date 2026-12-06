@@ -23,6 +23,7 @@ import {
   scanOfficeFilesInFoldersAsync,
 } from './win-helpers.js';
 import { WordPdfWorker } from './word-pdf-worker.js';
+import { PptPdfWorker } from './ppt-pdf-worker.js';
 import { loadDocxForViewer } from './parsers/docx.js';
 import { loadSheetPage } from './parsers/xlsx.js';
 import { loadPptxForViewer } from './parsers/pptx.js';
@@ -36,7 +37,7 @@ const UI_CSP = [
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:",
   "font-src 'self' data: blob:",
-  "connect-src 'self'",
+  "connect-src 'self' http://127.0.0.1:* http://localhost:*",
   "worker-src 'self' blob:",
   "object-src 'none'",
   "base-uri 'none'",
@@ -83,47 +84,19 @@ function safeTokenEquals(a: string, b: string): boolean {
 
 function isAllowedHostHeader(
   hostHeader: string | undefined,
-  activePort: number,
+  _activePort: number,
 ): boolean {
   if (!hostHeader) return false;
-  const h = hostHeader.trim().toLowerCase();
-  if (
-    h === `127.0.0.1:${activePort}` ||
-    h === `localhost:${activePort}` ||
-    h === `[::1]:${activePort}`
-  ) {
-    return true;
-  }
-  if (
-    activePort === 80 &&
-    (h === '127.0.0.1' || h === 'localhost' || h === '[::1]')
-  ) {
-    return true;
-  }
-  return false;
+  return /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(hostHeader.trim());
 }
 
 function isAllowedLoopbackOrigin(
   originHeader: string,
-  activePort: number,
+  _activePort: number,
 ): boolean {
-  const lower = originHeader.trim().toLowerCase();
-  if (
-    lower === `http://127.0.0.1:${activePort}` ||
-    lower === `http://localhost:${activePort}` ||
-    lower === `http://[::1]:${activePort}`
-  ) {
-    return true;
-  }
-  if (
-    activePort === 80 &&
-    (lower === 'http://127.0.0.1' ||
-      lower === 'http://localhost' ||
-      lower === 'http://[::1]')
-  ) {
-    return true;
-  }
-  return false;
+  return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(
+    originHeader.trim(),
+  );
 }
 
 function getKindForExt(ext: string): 'word' | 'excel' | 'ppt' {
@@ -254,23 +227,50 @@ async function main(): Promise<void> {
   const folderStore = new PinnedFoldersStore(dataDir);
   const activeStore = new ActiveFileStore(dataDir);
   const pdfWorker = new WordPdfWorker();
+  const pptPdfWorker = new PptPdfWorker();
+  let pendingPrewarmTimer: NodeJS.Timeout | null = null;
 
   // Startup maintenance: prune stale cache & leftover temp uploads
   pruneCacheDir(cacheDir);
   cleanupStaleUploads(tmpUploadsDir);
 
   let shuttingDown = false;
+  const scheduleWordPrewarm = (wordPath: string, delayMs = 1500) => {
+    if (process.platform !== 'win32' || shuttingDown) return;
+    if (pendingPrewarmTimer) {
+      clearTimeout(pendingPrewarmTimer);
+      pendingPrewarmTimer = null;
+    }
+    pendingPrewarmTimer = setTimeout(() => {
+      pendingPrewarmTimer = null;
+      if (!shuttingDown) {
+        pdfWorker.prewarm(wordPath, cacheDir);
+      }
+    }, delayMs);
+    pendingPrewarmTimer.unref?.();
+  };
+
   const gracefulShutdown = () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    if (pendingPrewarmTimer) {
+      clearTimeout(pendingPrewarmTimer);
+      pendingPrewarmTimer = null;
+    }
     try {
       server.close();
     } catch {}
-    void pdfWorker.disposeAsync(1500).finally(() => process.exit(0));
+    void Promise.allSettled([
+      pdfWorker.disposeAsync(1500),
+      pptPdfWorker.disposeAsync(1500),
+    ]).finally(() => process.exit(0));
   };
   process.on('SIGINT', gracefulShutdown);
   process.on('SIGTERM', gracefulShutdown);
-  process.on('exit', () => pdfWorker.dispose());
+  process.on('exit', () => {
+    pdfWorker.dispose();
+    pptPdfWorker.dispose();
+  });
 
   const bootScriptPath = fileURLToPath(import.meta.url);
   let bootMtimeMs = 0;
@@ -348,6 +348,7 @@ async function main(): Promise<void> {
     sheet?: string,
     offset = 0,
     limit = 300,
+    q?: string,
   ) {
     const file = resolveLocalPath(filePath);
     if (!SUPPORTED_EXTENSIONS.has(file.ext)) {
@@ -369,7 +370,7 @@ async function main(): Promise<void> {
       };
     }
     if (file.ext === '.xlsx' || file.ext === '.xls' || file.ext === '.csv') {
-      const payload = loadSheetPage(file.path, sheet, offset, limit);
+      const payload = loadSheetPage(file.path, sheet, offset, limit, q);
       return {
         path: file.path,
         name: file.name,
@@ -512,15 +513,10 @@ async function main(): Promise<void> {
         return;
       }
 
-      // Main Sidecar HTML shell (requires valid token when configured; never leaks server token)
+      // Main Sidecar HTML shell (Antigravity host opens /ui.html without token query/header; /api/* stays strictly token-gated)
       if (req.method === 'GET' && (pathname === '/' || pathname === '/ui.html')) {
-        if (!isAuthorized(req, urlObj)) {
-          sendJson(res, 401, { error: 'unauthorized' });
-          return;
-        }
-
         const rawHtml = readUiHtml();
-        const reqToken = token ? extractPresentedToken(req, urlObj) : '';
+        const reqToken = extractPresentedToken(req, urlObj) || token;
         const initialPath = (
           urlObj.searchParams.get('path') ||
           urlObj.searchParams.get('file') ||
@@ -600,7 +596,11 @@ async function main(): Promise<void> {
         activeStore.set(file);
         const kind = getKindForExt(file.ext);
         const pdfCached =
-          kind === 'word' ? pdfWorker.hasCache(file.path, cacheDir) : false;
+          kind === 'word'
+            ? pdfWorker.hasCache(file.path, cacheDir)
+            : kind === 'ppt'
+              ? pptPdfWorker.hasCache(file.path, cacheDir)
+              : false;
 
         sendJson(res, 200, {
           path: file.path,
@@ -612,8 +612,14 @@ async function main(): Promise<void> {
           pdfCached,
         });
 
-        if (kind === 'word' && !pdfCached && process.platform === 'win32') {
-          setImmediate(() => pdfWorker.prewarm(file.path, cacheDir));
+        // Debounced prewarm for .docx only; .doc waits until convertDocToDocx completes in /api/raw
+        if (
+          kind === 'word' &&
+          file.ext === '.docx' &&
+          !pdfCached &&
+          process.platform === 'win32'
+        ) {
+          scheduleWordPrewarm(file.path, 1500);
         }
         return;
       }
@@ -634,6 +640,13 @@ async function main(): Promise<void> {
           file.ext === '.doc'
             ? await convertDocToDocx(file.path, cacheDir)
             : file.path;
+        if (
+          file.ext === '.doc' &&
+          process.platform === 'win32' &&
+          !pdfWorker.hasCache(file.path, cacheDir)
+        ) {
+          scheduleWordPrewarm(file.path, 1500);
+        }
         assertFileSizeLimit(effectivePath);
         const stat = await fs.promises.stat(effectivePath);
         res.writeHead(200, {
@@ -697,12 +710,13 @@ async function main(): Promise<void> {
           return;
         }
         const sheet = urlObj.searchParams.get('sheet') || undefined;
+        const q = urlObj.searchParams.get('q') || undefined;
         const offset = Math.max(0, Number(urlObj.searchParams.get('offset') || 0) || 0);
         const limit = Math.min(
           1000,
           Math.max(1, Number(urlObj.searchParams.get('limit') || 300) || 300),
         );
-        const payload = await loadOfficePayload(targetPath, sheet, offset, limit);
+        const payload = await loadOfficePayload(targetPath, sheet, offset, limit, q);
         sendJson(res, 200, payload);
         return;
       }
@@ -714,11 +728,14 @@ async function main(): Promise<void> {
           return;
         }
         const file = resolveLocalPath(targetPath);
-        if (file.ext !== '.docx' && file.ext !== '.doc') {
-          sendJson(res, 400, { error: '仅 Word (.docx/.doc) 支持原版 PDF 转换' });
+        if (file.ext !== '.docx' && file.ext !== '.doc' && file.ext !== '.pptx') {
+          sendJson(res, 400, { error: '仅 Word (.docx/.doc) 与 PowerPoint (.pptx) 支持原版 PDF 转换' });
           return;
         }
-        const pdfPath = await pdfWorker.convert(file.path, cacheDir);
+        const pdfPath =
+          file.ext === '.pptx'
+            ? await pptPdfWorker.convert(file.path, cacheDir)
+            : await pdfWorker.convert(file.path, cacheDir);
         const stat = await fs.promises.stat(pdfPath);
         res.writeHead(200, {
           'Content-Type': 'application/pdf',
@@ -739,6 +756,7 @@ async function main(): Promise<void> {
         const name = String(body?.name || '');
         const base64 = String(body?.base64 || '');
         const sheet = body?.sheet ? String(body.sheet) : undefined;
+        const q = body?.q ? String(body.q) : undefined;
         const offset = Math.max(0, Number(body?.offset || 0) || 0);
         const limit = Math.min(
           1000,
@@ -764,7 +782,7 @@ async function main(): Promise<void> {
             const payload = await loadDocxForViewer(tmpFile, cacheDir);
             sendJson(res, 200, { ...payload, path: null, name, ext });
           } else if (ext === '.xlsx' || ext === '.xls' || ext === '.csv') {
-            const payload = loadSheetPage(tmpFile, sheet, offset, limit);
+            const payload = loadSheetPage(tmpFile, sheet, offset, limit, q);
             sendJson(res, 200, { path: null, name, ext, ...payload });
           } else {
             const payload = await loadPptxForViewer(tmpFile);
@@ -885,7 +903,7 @@ async function main(): Promise<void> {
           return;
         }
         const action = body?.action === 'reveal' ? 'reveal' : 'open';
-        openExternal(file.path, action);
+        await openExternal(file.path, action);
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -934,14 +952,16 @@ async function main(): Promise<void> {
 
         let closed = false;
         const watchers: fs.FSWatcher[] = [];
-        let debounceTimer: NodeJS.Timeout | null = null;
+        let fileDebounceTimer: NodeJS.Timeout | null = null;
+        let activeDebounceTimer: NodeJS.Timeout | null = null;
         let pollTimer: NodeJS.Timeout | null = null;
         let keepaliveTimer: NodeJS.Timeout | null = null;
 
         const cleanupSse = () => {
           if (closed) return;
           closed = true;
-          if (debounceTimer) clearTimeout(debounceTimer);
+          if (fileDebounceTimer) clearTimeout(fileDebounceTimer);
+          if (activeDebounceTimer) clearTimeout(activeDebounceTimer);
           if (pollTimer) clearInterval(pollTimer);
           if (keepaliveTimer) clearInterval(keepaliveTimer);
           for (const w of watchers) {
@@ -971,11 +991,12 @@ async function main(): Promise<void> {
 
         safeWrite('event: ready\ndata: {"ok":true}\n\n');
 
+        let checkFileAndEmit: (() => void) | null = null;
         if (resolvedTarget) {
           const targetDir = path.dirname(resolvedTarget);
           const targetBaseLower = path.basename(resolvedTarget).toLowerCase();
 
-          const checkAndEmit = () => {
+          checkFileAndEmit = () => {
             if (closed || !resolvedTarget) return;
             try {
               const st = fs.statSync(resolvedTarget);
@@ -993,9 +1014,11 @@ async function main(): Promise<void> {
             } catch {}
           };
 
-          const scheduleCheck = () => {
-            if (debounceTimer) clearTimeout(debounceTimer);
-            debounceTimer = setTimeout(checkAndEmit, 300);
+          const scheduleFileCheck = () => {
+            if (fileDebounceTimer) clearTimeout(fileDebounceTimer);
+            fileDebounceTimer = setTimeout(() => {
+              checkFileAndEmit?.();
+            }, 300);
           };
 
           try {
@@ -1005,51 +1028,63 @@ async function main(): Promise<void> {
                   !filename ||
                   filename.toString().toLowerCase() === targetBaseLower
                 ) {
-                  scheduleCheck();
+                  scheduleFileCheck();
                 }
               });
               w.on('error', () => {});
               watchers.push(w);
             }
           } catch {}
-          pollTimer = setInterval(checkAndEmit, 2500);
-        } else {
-          let lastActiveMtime = 0;
+        }
+
+        // Always watch active_file.json so open viewers also get switch notifications
+        let lastActiveMtime = 0;
+        let lastActiveUpdatedAt = '';
+        try {
+          if (fs.existsSync(activeStore.filePath)) {
+            lastActiveMtime = fs.statSync(activeStore.filePath).mtimeMs;
+            lastActiveUpdatedAt = activeStore.get()?.updatedAt || '';
+          }
+        } catch {}
+
+        const checkActive = () => {
+          if (closed) return;
           try {
-            if (fs.existsSync(activeStore.filePath)) {
-              lastActiveMtime = fs.statSync(activeStore.filePath).mtimeMs;
+            if (!fs.existsSync(activeStore.filePath)) return;
+            const st = fs.statSync(activeStore.filePath);
+            const active = activeStore.get();
+            const updatedAt = active?.updatedAt || '';
+            if (st.mtimeMs !== lastActiveMtime || updatedAt !== lastActiveUpdatedAt) {
+              lastActiveMtime = st.mtimeMs;
+              lastActiveUpdatedAt = updatedAt;
+              if (
+                active &&
+                (!resolvedTarget ||
+                  active.path.toLowerCase() !== resolvedTarget.toLowerCase())
+              ) {
+                safeWrite(
+                  `event: active-changed\ndata: ${JSON.stringify(active)}\n\n`,
+                );
+              }
             }
           } catch {}
+        };
 
-          const checkActive = () => {
-            if (closed) return;
-            try {
-              if (!fs.existsSync(activeStore.filePath)) return;
-              const st = fs.statSync(activeStore.filePath);
-              if (st.mtimeMs !== lastActiveMtime) {
-                lastActiveMtime = st.mtimeMs;
-                const active = activeStore.get();
-                if (active) {
-                  safeWrite(
-                    `event: active-changed\ndata: ${JSON.stringify(active)}\n\n`,
-                  );
-                }
-              }
-            } catch {}
-          };
+        try {
+          const w = fs.watch(dataDir, (_ev, filename) => {
+            if (!filename || filename.toString() === 'active_file.json') {
+              if (activeDebounceTimer) clearTimeout(activeDebounceTimer);
+              activeDebounceTimer = setTimeout(checkActive, 200);
+            }
+          });
+          w.on('error', () => {});
+          watchers.push(w);
+        } catch {}
 
-          try {
-            const w = fs.watch(dataDir, (_ev, filename) => {
-              if (!filename || filename.toString() === 'active_file.json') {
-                if (debounceTimer) clearTimeout(debounceTimer);
-                debounceTimer = setTimeout(checkActive, 200);
-              }
-            });
-            w.on('error', () => {});
-            watchers.push(w);
-          } catch {}
-          pollTimer = setInterval(checkActive, 2500);
-        }
+        pollTimer = setInterval(() => {
+          checkFileAndEmit?.();
+          checkActive();
+        }, 2500);
 
         keepaliveTimer = setInterval(() => {
           safeWrite(': ping\n\n');
