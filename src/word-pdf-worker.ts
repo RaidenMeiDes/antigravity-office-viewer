@@ -6,6 +6,7 @@ import { pruneCacheDir } from './win-helpers.js';
 
 interface PendingJob {
   src: string;
+  tmpSrc?: string;
   dst: string;
   tmpDst: string;
   cacheDir: string;
@@ -14,7 +15,8 @@ interface PendingJob {
 }
 
 const IDLE_SHUTDOWN_MS = 120_000;
-const JOB_TIMEOUT_MS = 35_000;
+const JOB_TIMEOUT_MS = 22_000;
+const MAX_TEMP_COPY_BYTES = 30 * 1024 * 1024;
 const PDF_MAGIC = Buffer.from('%PDF-', 'ascii');
 
 function isValidPdfFile(filePath: string): boolean {
@@ -117,15 +119,31 @@ export class WordPdfWorker {
     if (existing) return existing;
 
     const tmpDst = `${cachedPdf}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp.pdf`;
+    let tmpSrc: string | undefined;
+    let effectiveSrc = wordPath;
+    try {
+      const st = fs.statSync(wordPath);
+      if (st.size <= MAX_TEMP_COPY_BYTES) {
+        const candidate = `${tmpDst}.src${path.extname(wordPath).toLowerCase()}`;
+        fs.copyFileSync(wordPath, candidate);
+        tmpSrc = candidate;
+        effectiveSrc = candidate;
+      }
+    } catch {
+      if (tmpSrc) safeRemoveFile(tmpSrc);
+      tmpSrc = undefined;
+      effectiveSrc = wordPath;
+    }
 
     const promise = new Promise<string>((resolve, reject) => {
       this.enqueue(
-        { src: wordPath, dst: cachedPdf, tmpDst, cacheDir, resolve, reject },
+        { src: effectiveSrc, tmpSrc, dst: cachedPdf, tmpDst, cacheDir, resolve, reject },
         false,
       );
     }).finally(() => {
       this.inFlight.delete(cachedPdf);
       safeRemoveFile(tmpDst);
+      if (tmpSrc) safeRemoveFile(tmpSrc);
     });
 
     this.inFlight.set(cachedPdf, promise);
@@ -155,6 +173,8 @@ export class WordPdfWorker {
         $word = New-Object -ComObject Word.Application
         $word.Visible = $false
         $word.DisplayAlerts = 0
+        try { $word.AutomationSecurity = 3 } catch {}
+        try { $word.Options.ConfirmConversions = $false } catch {}
         $anchor = $word.Documents.Add()
         try {
           $afterPids = @(Get-Process -Name WINWORD -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
@@ -359,7 +379,7 @@ export class WordPdfWorker {
         this.current = null;
         safeRemoveFile(next.job.tmpDst);
         this.killProc();
-        next.job.reject(new Error('Word 原版 PDF 转换超时 (35s)'));
+        next.job.reject(new Error('Word 原版 PDF 转换超时 (22s)'));
         this.pump();
       }
     }, JOB_TIMEOUT_MS);

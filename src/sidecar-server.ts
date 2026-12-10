@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import http from 'node:http';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -31,6 +32,7 @@ import { loadPptxForViewer } from './parsers/pptx.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIND_HOST = '127.0.0.1';
 const DEFAULT_PORT = 18392;
+const MAX_SSE_CLIENTS = 2;
 const UI_CSP = [
   "default-src 'self'",
   "script-src 'self'",
@@ -42,6 +44,83 @@ const UI_CSP = [
   "object-src 'none'",
   "base-uri 'none'",
 ].join('; ');
+
+const FALLBACK_PRELOAD_JS = `(function() {
+  let currentWorkspaceUris = [];
+  let hasInitialWorkspace = false;
+  const workspaceListeners = new Set();
+  let resolveInitialWorkspace;
+  const initialWorkspacePromise = new Promise((r) => { resolveInitialWorkspace = r; });
+
+  window.addEventListener('message', (event) => {
+    if (event.source !== window.parent && event.source !== window) return;
+    const msg = event.data;
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'workspace-change') {
+      const payload = msg.payload || {};
+      currentWorkspaceUris = Array.isArray(payload.workspaceUris) ? [...payload.workspaceUris] : [];
+      hasInitialWorkspace = true;
+      resolveInitialWorkspace();
+      for (const fn of workspaceListeners) {
+        try { fn([...currentWorkspaceUris]); } catch {}
+      }
+    }
+  });
+
+  window.sidecar = window.sidecar || {
+    async getWorkspaceUris() {
+      if (window.parent === window) return [];
+      await Promise.race([initialWorkspacePromise, new Promise((r) => setTimeout(r, 400))]);
+      return [...currentWorkspaceUris];
+    },
+    onWorkspaceChange(listener) {
+      if (typeof listener !== 'function') return () => {};
+      workspaceListeners.add(listener);
+      if (hasInitialWorkspace) {
+        queueMicrotask(() => { if (workspaceListeners.has(listener)) listener([...currentWorkspaceUris]); });
+      }
+      return () => { workspaceListeners.delete(listener); };
+    }
+  };
+})();`;
+
+let cachedPreloadJs: string | null = null;
+function loadPreloadJs(): string {
+  if (cachedPreloadJs !== null) return cachedPreloadJs;
+  const candidates = [
+    process.env.ANTIGRAVITY_APP_DATA_DIR?.trim()
+      ? path.join(
+          process.env.ANTIGRAVITY_APP_DATA_DIR.trim(),
+          'lib',
+          'node_modules',
+          'sidecar_sdk',
+          'preload.js',
+        )
+      : '',
+    path.join(
+      os.homedir(),
+      '.gemini',
+      'antigravity',
+      'lib',
+      'node_modules',
+      'sidecar_sdk',
+      'preload.js',
+    ),
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        const content = fs.readFileSync(candidate, 'utf-8');
+        if (content.trim()) {
+          cachedPreloadJs = content;
+          return cachedPreloadJs;
+        }
+      }
+    } catch {}
+  }
+  cachedPreloadJs = FALLBACK_PRELOAD_JS;
+  return cachedPreloadJs;
+}
 
 function getCliArg(prefix: string): string | undefined {
   for (const arg of process.argv.slice(2)) {
@@ -229,10 +308,18 @@ async function main(): Promise<void> {
   const pdfWorker = new WordPdfWorker();
   const pptPdfWorker = new PptPdfWorker();
   let pendingPrewarmTimer: NodeJS.Timeout | null = null;
+  const activeSseClients = new Set<{
+    res: http.ServerResponse;
+    cleanup: () => void;
+  }>();
 
-  // Startup maintenance: prune stale cache & leftover temp uploads
-  pruneCacheDir(cacheDir);
-  cleanupStaleUploads(tmpUploadsDir);
+  // Global crash guards so transient async errors cannot bring down the Sidecar
+  process.on('uncaughtException', (err) => {
+    console.error('[office-viewer-sidecar] uncaughtException:', err);
+  });
+  process.on('unhandledRejection', (reason) => {
+    console.error('[office-viewer-sidecar] unhandledRejection:', reason);
+  });
 
   let shuttingDown = false;
   const scheduleWordPrewarm = (wordPath: string, delayMs = 1500) => {
@@ -257,8 +344,17 @@ async function main(): Promise<void> {
       clearTimeout(pendingPrewarmTimer);
       pendingPrewarmTimer = null;
     }
+    for (const client of Array.from(activeSseClients)) {
+      client.cleanup();
+      try {
+        if (!client.res.writableEnded && !client.res.destroyed) {
+          client.res.end();
+        }
+      } catch {}
+    }
     try {
       server.close();
+      (server as any).closeAllConnections?.();
     } catch {}
     void Promise.allSettled([
       pdfWorker.disposeAsync(1500),
@@ -343,6 +439,30 @@ async function main(): Promise<void> {
     return safeTokenEquals(presented, token);
   }
 
+  function safeRecordFile(file: ReturnType<typeof resolveLocalPath>) {
+    let recent = recentStore.list();
+    try {
+      recent = recentStore.record(file);
+    } catch (err) {
+      console.warn('[office-viewer-sidecar] recentStore.record failed:', err);
+    }
+    try {
+      const prev = activeStore.get();
+      const prevUpdatedMs = prev?.updatedAt ? Date.parse(prev.updatedAt) : 0;
+      const sameRecentActive =
+        prev &&
+        prev.path.toLowerCase() === file.path.toLowerCase() &&
+        Number.isFinite(prevUpdatedMs) &&
+        Date.now() - prevUpdatedMs < 1500;
+      if (!sameRecentActive) {
+        activeStore.set(file);
+      }
+    } catch (err) {
+      console.warn('[office-viewer-sidecar] activeStore.set failed:', err);
+    }
+    return recent;
+  }
+
   async function loadOfficePayload(
     filePath: string,
     sheet?: string,
@@ -356,8 +476,7 @@ async function main(): Promise<void> {
         `不支持的文件格式: ${file.ext}（支持 ${Array.from(SUPPORTED_EXTENSIONS).join(', ')}）`,
       );
     }
-    const recent = recentStore.record(file);
-    activeStore.set(file);
+    const recent = safeRecordFile(file);
 
     if (file.ext === '.docx' || file.ext === '.doc') {
       const payload = await loadDocxForViewer(file.path, cacheDir);
@@ -433,6 +552,17 @@ async function main(): Promise<void> {
     try {
       if (req.method === 'GET' && pathname === '/healthz') {
         sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/preload.js') {
+        const script = loadPreloadJs();
+        res.writeHead(200, {
+          'Content-Type': 'application/javascript; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.end(script);
         return;
       }
 
@@ -592,8 +722,7 @@ async function main(): Promise<void> {
           sendJson(res, 400, { error: `不支持的文件格式: ${file.ext}` });
           return;
         }
-        recentStore.record(file);
-        activeStore.set(file);
+        safeRecordFile(file);
         const kind = getKindForExt(file.ext);
         const pdfCached =
           kind === 'word'
@@ -612,14 +741,15 @@ async function main(): Promise<void> {
           pdfCached,
         });
 
-        // Debounced prewarm for .docx only; .doc waits until convertDocToDocx completes in /api/raw
+        // Prewarm only when explicitly requested (e.g. user is actively in PDF mode)
         if (
+          urlObj.searchParams.get('prewarm') === '1' &&
           kind === 'word' &&
           file.ext === '.docx' &&
           !pdfCached &&
           process.platform === 'win32'
         ) {
-          scheduleWordPrewarm(file.path, 1500);
+          scheduleWordPrewarm(file.path, 2000);
         }
         return;
       }
@@ -908,6 +1038,79 @@ async function main(): Promise<void> {
         return;
       }
 
+      // Lightweight zero-socket conditional polling endpoint (replaces persistent SSE in UI)
+      if (req.method === 'GET' && pathname === '/api/poll') {
+        const targetParam = (urlObj.searchParams.get('path') || '').trim();
+        let fileInfo: {
+          path: string;
+          exists: boolean;
+          mtimeMs: number;
+          size: number;
+        } | null = null;
+
+        if (targetParam) {
+          let cleaned = targetParam;
+          if (
+            (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+            (cleaned.startsWith("'") && cleaned.endsWith("'"))
+          ) {
+            cleaned = cleaned.slice(1, -1).trim();
+          }
+          if (/^file:\/\//i.test(cleaned)) {
+            try {
+              cleaned = fileURLToPath(cleaned);
+            } catch {}
+          }
+          const resolvedPath = path.resolve(cleaned);
+          const ext = path.extname(resolvedPath).toLowerCase();
+          if (!SUPPORTED_EXTENSIONS.has(ext)) {
+            sendJson(res, 400, {
+              error: `不支持监听该文件格式: ${ext || '(无扩展名)'}`,
+            });
+            return;
+          }
+          try {
+            const st = await fs.promises.stat(resolvedPath);
+            if (st.isFile()) {
+              fileInfo = {
+                path: resolvedPath,
+                exists: true,
+                mtimeMs: st.mtimeMs,
+                size: st.size,
+              };
+            } else {
+              fileInfo = {
+                path: resolvedPath,
+                exists: false,
+                mtimeMs: 0,
+                size: 0,
+              };
+            }
+          } catch {
+            fileInfo = {
+              path: resolvedPath,
+              exists: false,
+              mtimeMs: 0,
+              size: 0,
+            };
+          }
+        }
+
+        let active = null;
+        try {
+          active = activeStore.get();
+        } catch {}
+
+        sendJson(res, 200, {
+          ok: true,
+          file: fileInfo,
+          active,
+          serverTime: Date.now(),
+        });
+        checkBootScriptUpdated();
+        return;
+      }
+
       // SSE real-time file-change & active-file watcher
       if (req.method === 'GET' && pathname === '/api/events') {
         const targetParam = (urlObj.searchParams.get('path') || '').trim();
@@ -944,6 +1147,19 @@ async function main(): Promise<void> {
           }
         }
 
+        while (activeSseClients.size >= MAX_SSE_CLIENTS) {
+          const oldest = activeSseClients.values().next().value;
+          if (!oldest) break;
+          activeSseClients.delete(oldest);
+          try {
+            if (!oldest.res.writableEnded && !oldest.res.destroyed) {
+              oldest.res.write('event: displaced\ndata: {"reason":"superseded"}\n\n');
+              oldest.res.end();
+            }
+          } catch {}
+          oldest.cleanup();
+        }
+
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
@@ -956,10 +1172,14 @@ async function main(): Promise<void> {
         let activeDebounceTimer: NodeJS.Timeout | null = null;
         let pollTimer: NodeJS.Timeout | null = null;
         let keepaliveTimer: NodeJS.Timeout | null = null;
+        let clientHandle: { res: http.ServerResponse; cleanup: () => void } | null = null;
 
         const cleanupSse = () => {
           if (closed) return;
           closed = true;
+          if (clientHandle) {
+            activeSseClients.delete(clientHandle);
+          }
           if (fileDebounceTimer) clearTimeout(fileDebounceTimer);
           if (activeDebounceTimer) clearTimeout(activeDebounceTimer);
           if (pollTimer) clearInterval(pollTimer);
@@ -970,6 +1190,9 @@ async function main(): Promise<void> {
             } catch {}
           }
         };
+
+        clientHandle = { res, cleanup: cleanupSse };
+        activeSseClients.add(clientHandle);
 
         const safeWrite = (chunk: string): boolean => {
           if (closed || res.writableEnded || res.destroyed) {
@@ -1084,6 +1307,7 @@ async function main(): Promise<void> {
         pollTimer = setInterval(() => {
           checkFileAndEmit?.();
           checkActive();
+          checkBootScriptUpdated();
         }, 2500);
 
         keepaliveTimer = setInterval(() => {
@@ -1100,6 +1324,14 @@ async function main(): Promise<void> {
     }
   });
 
+  server.keepAliveTimeout = 5000;
+  server.headersTimeout = 15000;
+
+  server.on('error', (err) => {
+    console.error('[office-viewer-sidecar] server error:', err);
+    process.exit(1);
+  });
+
   server.listen(port, BIND_HOST, () => {
     const addr = server.address();
     const actualPort = typeof addr === 'object' && addr ? addr.port : port;
@@ -1107,6 +1339,13 @@ async function main(): Promise<void> {
     console.log(
       `[office-viewer-sidecar] listening on http://${BIND_HOST}:${actualPort} (dataDir=${dataDir})`,
     );
+    setTimeout(() => {
+      if (shuttingDown) return;
+      try {
+        pruneCacheDir(cacheDir);
+        cleanupStaleUploads(tmpUploadsDir);
+      } catch {}
+    }, 2000).unref?.();
   });
 }
 

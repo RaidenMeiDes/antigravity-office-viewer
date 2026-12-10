@@ -6,6 +6,7 @@ import { pruneCacheDir } from './win-helpers.js';
 
 interface PendingPptJob {
   src: string;
+  tmpSrc?: string;
   dst: string;
   tmpDst: string;
   cacheDir: string;
@@ -14,7 +15,8 @@ interface PendingPptJob {
 }
 
 const IDLE_SHUTDOWN_MS = 120_000;
-const JOB_TIMEOUT_MS = 35_000;
+const JOB_TIMEOUT_MS = 22_000;
+const MAX_TEMP_COPY_BYTES = 30 * 1024 * 1024;
 const PDF_MAGIC = Buffer.from('%PDF-', 'ascii');
 
 function isValidPdfFile(filePath: string): boolean {
@@ -106,15 +108,31 @@ export class PptPdfWorker {
     if (existing) return existing;
 
     const tmpDst = `${cachedPdf}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp.pdf`;
+    let tmpSrc: string | undefined;
+    let effectiveSrc = pptPath;
+    try {
+      const st = fs.statSync(pptPath);
+      if (st.size <= MAX_TEMP_COPY_BYTES) {
+        const candidate = `${tmpDst}.src${path.extname(pptPath).toLowerCase()}`;
+        fs.copyFileSync(pptPath, candidate);
+        tmpSrc = candidate;
+        effectiveSrc = candidate;
+      }
+    } catch {
+      if (tmpSrc) safeRemoveFile(tmpSrc);
+      tmpSrc = undefined;
+      effectiveSrc = pptPath;
+    }
 
     const promise = new Promise<string>((resolve, reject) => {
       this.enqueue(
-        { src: pptPath, dst: cachedPdf, tmpDst, cacheDir, resolve, reject },
+        { src: effectiveSrc, tmpSrc, dst: cachedPdf, tmpDst, cacheDir, resolve, reject },
         false,
       );
     }).finally(() => {
       this.inFlight.delete(cachedPdf);
       safeRemoveFile(tmpDst);
+      if (tmpSrc) safeRemoveFile(tmpSrc);
     });
 
     this.inFlight.set(cachedPdf, promise);
@@ -144,6 +162,7 @@ export class PptPdfWorker {
         $launchedByUs = ($beforePids.Count -eq 0)
         $ppt = New-Object -ComObject PowerPoint.Application
         try { $ppt.DisplayAlerts = 1 } catch {}
+        try { $ppt.AutomationSecurity = 3 } catch {}
         if ($launchedByUs) {
           try {
             $afterPids = @(Get-Process -Name POWERPNT -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
@@ -352,7 +371,7 @@ export class PptPdfWorker {
         this.current = null;
         safeRemoveFile(next.job.tmpDst);
         this.killProc();
-        next.job.reject(new Error('PPT 原版 PDF 转换超时 (35s)'));
+        next.job.reject(new Error('PPT 原版 PDF 转换超时 (22s)'));
         this.pump();
       }
     }, JOB_TIMEOUT_MS);

@@ -556,6 +556,7 @@ async function run() {
     assert.ok(uiHtml.includes('id="office-boot"'));
     assert.ok(uiHtml.includes('type="application/json"'));
     assert.ok(uiHtml.includes('发酵豆乳研究进展.docx'));
+    assert.ok(uiHtml.includes('/preload.js'));
     assert.ok(uiHtml.includes('<script src="/assets/app.js?v='));
     assert.ok(uiHtml.includes(`&token=${token}`));
     assert.ok(!uiHtml.includes('type="module"'));
@@ -569,7 +570,15 @@ async function run() {
     assert.ok(jsRes.headers.get('cache-control')?.includes('max-age='));
     const jsCode = await jsRes.text();
     assert.ok(!jsCode.includes('import.meta'), 'app.js must not contain import.meta');
+    assert.ok(jsCode.includes('/api/poll'), 'app.js must use /api/poll short polling');
+    assert.ok(!jsCode.includes('new EventSource'), 'app.js must not open persistent EventSource connections');
     new Function(jsCode);
+
+    const preloadRes = await fetch(`${baseUrl}/preload.js`);
+    assert.equal(preloadRes.status, 200, 'GET /preload.js must return 200');
+    assert.ok(preloadRes.headers.get('content-type')?.includes('javascript'));
+    const preloadCode = await preloadRes.text();
+    new Function(preloadCode);
 
     const pdfEngineRes = await fetch(`${baseUrl}/assets/pdf-engine.js`);
     assert.equal(pdfEngineRes.status, 200);
@@ -783,6 +792,81 @@ async function run() {
     assert.ok(ssePayload.includes('event: file-changed'));
     assert.ok(ssePayload.includes('event: active-changed'));
     sseAbort.abort();
+
+    // SSE cap regression: opening 3 concurrent /api/events streams evicts the oldest with event: displaced
+    // and keeps HTTP/1.1 slots free for GET /ui.html
+    const c1Abort = new AbortController();
+    const c2Abort = new AbortController();
+    const c3Abort = new AbortController();
+    try {
+      const c1Res = await fetch(`${baseUrl}/api/events?token=${token}`, { signal: c1Abort.signal });
+      assert.equal(c1Res.status, 200);
+      const c1Displaced = new Promise(async (resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Expected oldest SSE client to be displaced')), 4000);
+        const reader = c1Res.body.getReader();
+        const decoder = new TextDecoder();
+        let out = '';
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (value) out += decoder.decode(value, { stream: true });
+            if (done) {
+              clearTimeout(timer);
+              resolve(out);
+              break;
+            }
+          }
+        } catch (err) {
+          clearTimeout(timer);
+          if (!c1Abort.signal.aborted) reject(err);
+        }
+      });
+
+      const c2Res = await fetch(`${baseUrl}/api/events?token=${token}`, { signal: c2Abort.signal });
+      assert.equal(c2Res.status, 200);
+      const c3Res = await fetch(`${baseUrl}/api/events?token=${token}`, { signal: c3Abort.signal });
+      assert.equal(c3Res.status, 200);
+
+      const displacedText = await c1Displaced;
+      assert.ok(displacedText.includes('event: displaced'), 'Oldest SSE stream must receive displaced event');
+
+      const uiCheck = await fetch(`${baseUrl}/ui.html`);
+      assert.equal(uiCheck.status, 200, 'GET /ui.html must remain responsive with capped SSE clients');
+      console.log('Verified SSE connection cap & displacement regression check');
+    } finally {
+      c1Abort.abort();
+      c2Abort.abort();
+      c3Abort.abort();
+    }
+
+    // /api/poll short-polling regression check
+    const unauthPoll = await fetch(`${baseUrl}/api/poll`);
+    assert.equal(unauthPoll.status, 401, '/api/poll must enforce Sidecar token');
+    const badPoll = await fetch(
+      `${baseUrl}/api/poll?path=${encodeURIComponent(fakeExePath)}&token=${token}`,
+    );
+    assert.equal(badPoll.status, 400, '/api/poll must reject non-Office extensions');
+
+    const poll1 = await fetch(
+      `${baseUrl}/api/poll?path=${encodeURIComponent(docxPath)}`,
+      { headers },
+    ).then((r) => r.json());
+    assert.equal(poll1.ok, true);
+    assert.equal(poll1.file?.exists, true);
+    assert.ok(typeof poll1.file?.mtimeMs === 'number' && poll1.file.mtimeMs > 0);
+    assert.ok(typeof poll1.file?.size === 'number' && poll1.file.size > 0);
+
+    const bumpedTime = new Date(Date.now() + 5000);
+    fs.utimesSync(docxPath, bumpedTime, bumpedTime);
+    await fetch(`${baseUrl}/api/meta?path=${encodeURIComponent(docxPath)}`, { headers });
+    const poll2 = await fetch(
+      `${baseUrl}/api/poll?path=${encodeURIComponent(docxPath)}`,
+      { headers },
+    ).then((r) => r.json());
+    assert.equal(poll2.ok, true);
+    assert.notEqual(poll2.file?.mtimeMs, poll1.file?.mtimeMs, '/api/poll must observe updated file mtimeMs');
+    assert.equal(poll2.active?.path, docxPath, '/api/poll must report latest active file');
+    console.log('Verified /api/poll short-polling & /preload.js regression checks');
 
     console.log('ALL SIDECAR + MCP E2E ASSERTIONS PASSED!');
   } finally {

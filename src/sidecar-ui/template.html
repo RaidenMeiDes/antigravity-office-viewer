@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Office 文档预览</title>
     <link rel="stylesheet" href="/*__CSS_HREF__*/" />
+    <script src="/preload.js"></script>
     <script id="office-boot" type="application/json" data-pdf-engine-src="/*__PDF_ENGINE_SRC__*/">/*__BOOT_JSON__*/</script>
   </head>
   <body>
@@ -126,7 +127,8 @@
             <div class="error-title">无法预览该文档</div>
             <div id="error-msg" class="error-msg"></div>
             <div class="error-actions">
-              <button id="btn-err-external" class="btn btn-primary hidden" type="button">用系统默认软件打开</button>
+              <button id="btn-err-retry" class="btn btn-primary" type="button">↻ 重试加载</button>
+              <button id="btn-err-external" class="btn hidden" type="button">用系统默认软件打开</button>
               <button id="btn-err-home" class="btn" type="button">返回首页</button>
             </div>
           </div>

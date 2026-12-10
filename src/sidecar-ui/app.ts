@@ -138,6 +138,7 @@ interface ViewerState {
   currentExt: string;
   currentKind: 'word' | 'excel' | 'ppt' | null;
   currentMtimeMs: number | null;
+  currentSize: number | null;
   uploadedFile: { name: string; base64: string } | null;
   autoWatch: boolean;
   isLoading: boolean;
@@ -180,6 +181,7 @@ const state: ViewerState = {
   currentExt: '',
   currentKind: null,
   currentMtimeMs: null,
+  currentSize: null,
   uploadedFile: null,
   autoWatch: true,
   isLoading: false,
@@ -234,7 +236,13 @@ window.fetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response>
 };
 
 let loadSeq = 0;
-let eventSource: EventSource | null = null;
+let pollTimer: number | null = null;
+let pollInFlight = false;
+let pollFailCount = 0;
+let pollTargetPath: string | null = null;
+let lastKnownActivePath: string | null = null;
+let lastKnownActiveUpdatedAt: string | null = null;
+let hasActiveBaseline = false;
 let activePdfDoc: any = null;
 let activePdfTask: any = null;
 let activePdfPath: string | null = null;
@@ -317,29 +325,106 @@ function withToken(rawUrl: string): string {
   return `${rawUrl}${sep}token=${encodeURIComponent(state.token)}`;
 }
 
-async function apiFetch(url: string, options: RequestInit = {}): Promise<any> {
-  const headers = new Headers(options.headers || {});
-  if (state.token) headers.set('X-Sidecar-Token', state.token);
-  if (options.body && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json');
-  }
-  const res = await fetch(withToken(url), { ...options, headers });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data?.error || `请求失败 (${res.status})`);
-  }
-  return data;
+interface ApiFetchOptions extends RequestInit {
+  timeoutMs?: number;
+  retries?: number;
 }
 
-async function fetchBinary(url: string): Promise<ArrayBuffer> {
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+function isTransientHttpStatus(status: number): boolean {
+  return status === 502 || status === 503 || status === 504;
+}
+
+async function apiFetch(url: string, options: ApiFetchOptions = {}): Promise<any> {
+  const { timeoutMs = 15000, retries, ...fetchInit } = options;
+  const method = (fetchInit.method || 'GET').toUpperCase();
+  const maxRetries = retries ?? (method === 'GET' ? 2 : 0);
+  const headers = new Headers(fetchInit.headers || {});
+  if (state.token) headers.set('X-Sidecar-Token', state.token);
+  if (fetchInit.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const targetUrl = withToken(url);
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const res = await fetchWithTimeout(
+        targetUrl,
+        { ...fetchInit, headers },
+        timeoutMs,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (attempt < maxRetries && isTransientHttpStatus(res.status)) {
+          await new Promise((r) => window.setTimeout(r, 350 * (attempt + 1)));
+          continue;
+        }
+        throw new Error(data?.error || `请求失败 (${res.status})`);
+      }
+      return data;
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        throw new Error(
+          `请求超时 (${Math.round(timeoutMs / 1000)}s)，请点击重试或检查插件状态`,
+        );
+      }
+      if (attempt < maxRetries && err instanceof TypeError) {
+        await new Promise((r) => window.setTimeout(r, 350 * (attempt + 1)));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error('请求失败');
+}
+
+async function fetchBinary(
+  url: string,
+  opts: { timeoutMs?: number; retries?: number } = {},
+): Promise<ArrayBuffer> {
+  const timeoutMs = opts.timeoutMs ?? 25000;
+  const maxRetries = opts.retries ?? 1;
   const headers = new Headers();
   if (state.token) headers.set('X-Sidecar-Token', state.token);
-  const res = await fetch(withToken(url), { headers });
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
-    throw new Error(data?.error || `下载文件失败 (${res.status})`);
+  const targetUrl = withToken(url);
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const res = await fetchWithTimeout(targetUrl, { headers }, timeoutMs);
+      if (!res.ok) {
+        if (attempt < maxRetries && isTransientHttpStatus(res.status)) {
+          await new Promise((r) => window.setTimeout(r, 350 * (attempt + 1)));
+          continue;
+        }
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data?.error || `下载文件失败 (${res.status})`);
+      }
+      return await res.arrayBuffer();
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        throw new Error(`加载文件超时 (${Math.round(timeoutMs / 1000)}s)`);
+      }
+      if (attempt < maxRetries && err instanceof TypeError) {
+        await new Promise((r) => window.setTimeout(r, 350 * (attempt + 1)));
+        continue;
+      }
+      throw err;
+    }
   }
-  return res.arrayBuffer();
+  throw new Error('下载文件失败');
 }
 
 function showToast(msg: string): void {
@@ -590,6 +675,7 @@ function returnHome(): void {
   state.currentExt = '';
   state.currentKind = null;
   state.currentMtimeMs = null;
+  state.currentSize = null;
   state.uploadedFile = null;
   state.wordBuffer = null;
   state.excelPayload = null;
@@ -602,7 +688,7 @@ function returnHome(): void {
   state.isLoading = false;
   updateHeader();
   showView('home');
-  connectEventStream(null);
+  startPolling(null);
   void refreshWorkspaceFiles();
 }
 
@@ -811,52 +897,113 @@ async function refreshWorkspaceFiles(): Promise<void> {
   } catch {}
 }
 
-function connectEventStream(filePath: string | null): void {
-  if (eventSource) {
-    eventSource.close();
-    eventSource = null;
+const POLL_INTERVAL_MS = 2500;
+
+function stopPolling(): void {
+  if (pollTimer !== null) {
+    window.clearTimeout(pollTimer);
+    pollTimer = null;
   }
-  const url = filePath
-    ? withToken(`/api/events?path=${encodeURIComponent(filePath)}`)
-    : withToken('/api/events');
-  const es = new EventSource(url);
-  eventSource = es;
+}
 
-  es.addEventListener('file-changed', (ev: MessageEvent) => {
-    if (!state.autoWatch || !state.currentPath || state.isLoading) return;
-    let payload: any = {};
-    try {
-      payload = JSON.parse(ev.data || '{}');
-    } catch {}
+function scheduleNextPoll(): void {
+  stopPolling();
+  if (document.hidden) return;
+  const delay =
+    pollFailCount > 0
+      ? Math.min(10000, POLL_INTERVAL_MS * Math.pow(2, pollFailCount - 1))
+      : POLL_INTERVAL_MS;
+  pollTimer = window.setTimeout(() => {
+    pollTimer = null;
+    void runPollOnce();
+  }, delay);
+}
+
+async function runPollOnce(): Promise<void> {
+  if (document.hidden || pollInFlight) {
+    if (!document.hidden) scheduleNextPoll();
+    return;
+  }
+  pollInFlight = true;
+  try {
+    const target = pollTargetPath;
+    const pollUrl = target
+      ? `/api/poll?path=${encodeURIComponent(target)}`
+      : '/api/poll';
+    const data = await apiFetch(pollUrl, { timeoutMs: 5000, retries: 0 });
+    pollFailCount = 0;
+
     if (
-      payload.path &&
-      payload.path.toLowerCase() !== state.currentPath.toLowerCase()
+      state.autoWatch &&
+      state.currentPath &&
+      !state.isLoading &&
+      data?.file?.exists &&
+      typeof data.file.path === 'string' &&
+      data.file.path.toLowerCase() === state.currentPath.toLowerCase()
     ) {
-      return;
+      if (state.currentMtimeMs === null) {
+        state.currentMtimeMs = data.file.mtimeMs;
+        state.currentSize = data.file.size;
+      } else {
+        const mtimeChanged = data.file.mtimeMs !== state.currentMtimeMs;
+        const sizeChanged =
+          state.currentSize !== null && data.file.size !== state.currentSize;
+        if (state.currentSize === null) {
+          state.currentSize = data.file.size;
+        }
+        if (mtimeChanged || sizeChanged) {
+          state.currentMtimeMs = data.file.mtimeMs;
+          state.currentSize = data.file.size;
+          void refreshCurrentDocument(true);
+          showToast('文档已更新，已自动刷新');
+        }
+      }
     }
-    void refreshCurrentDocument(true);
-    showToast('文档已更新，已自动刷新');
-  });
 
-  es.addEventListener('active-changed', (ev: MessageEvent) => {
-    if (!state.autoWatch) return;
-    try {
-      const active = JSON.parse(ev.data || '{}');
-      if (!active?.path) return;
-      if (!state.currentPath) {
-        void loadLocalFile(active.path);
-        return;
+    const active = data?.active;
+    if (active?.path) {
+      const activeUpdatedAt = String(active.updatedAt || '');
+      if (!hasActiveBaseline) {
+        lastKnownActivePath = active.path;
+        lastKnownActiveUpdatedAt = activeUpdatedAt;
+        hasActiveBaseline = true;
+      } else if (
+        activeUpdatedAt !== lastKnownActiveUpdatedAt ||
+        active.path.toLowerCase() !== (lastKnownActivePath || '').toLowerCase()
+      ) {
+        lastKnownActivePath = active.path;
+        lastKnownActiveUpdatedAt = activeUpdatedAt;
+        if (state.autoWatch) {
+          if (!state.currentPath) {
+            void loadLocalFile(active.path);
+          } else if (
+            active.path.toLowerCase() !== state.currentPath.toLowerCase()
+          ) {
+            state.pendingActivePath = active.path;
+            const labelName =
+              active.name || active.path.split(/[/\\]/).pop() || active.path;
+            elActiveBannerText.textContent = `AI 刚打开/更新：${labelName}`;
+            elActiveBannerText.title = active.path;
+            elActiveBanner.classList.remove('hidden');
+          }
+        }
       }
-      if (active.path.toLowerCase() !== state.currentPath.toLowerCase()) {
-        state.pendingActivePath = active.path;
-        const labelName =
-          active.name || active.path.split(/[/\\]/).pop() || active.path;
-        elActiveBannerText.textContent = `AI 刚打开/更新：${labelName}`;
-        elActiveBannerText.title = active.path;
-        elActiveBanner.classList.remove('hidden');
-      }
-    } catch {}
-  });
+    }
+  } catch {
+    pollFailCount = Math.min(pollFailCount + 1, 4);
+  } finally {
+    pollInFlight = false;
+    if (!document.hidden) {
+      scheduleNextPoll();
+    }
+  }
+}
+
+function startPolling(filePath: string | null): void {
+  pollTargetPath = filePath;
+  pollFailCount = 0;
+  stopPolling();
+  scheduleNextPoll();
 }
 
 function escapeHtml(text: string): string {
@@ -1387,6 +1534,7 @@ async function loadPdfDocument(
   targetPath: string,
   kind: 'word' | 'ppt',
   preserveScrollTop?: number,
+  preloadedBuf?: ArrayBuffer,
 ): Promise<void> {
   const seq = loadSeq;
   showView('pdf');
@@ -1405,9 +1553,12 @@ async function loadPdfDocument(
   try {
     const [pdfEngine, buf] = await Promise.all([
       loadPdfEngine(),
-      fetchBinary(
-        `/api/pdf?path=${encodeURIComponent(targetPath)}&v=${state.currentMtimeMs || Date.now()}`,
-      ),
+      preloadedBuf
+        ? Promise.resolve(preloadedBuf)
+        : fetchBinary(
+            `/api/pdf?path=${encodeURIComponent(targetPath)}&v=${state.currentMtimeMs || Date.now()}`,
+            { timeoutMs: 25000, retries: 0 },
+          ),
     ]);
     if (
       seq !== loadSeq ||
@@ -1445,8 +1596,15 @@ async function loadPdfDocument(
     }
   } catch (err: any) {
     if (seq === loadSeq && isActivePdfMode()) {
-      const label = kind === 'ppt' ? 'PPT 原版 PDF 渲染失败' : 'Word 原版 PDF 渲染失败';
-      elPdfPages.innerHTML = `<div class="error-box" style="margin:24px auto;"><div class="error-title">${label}</div><div class="error-msg">${escapeHtml(err?.message || String(err))}</div></div>`;
+      if (kind === 'word') {
+        state.wordEngine = 'docx';
+        showToast('原版 PDF 加载失败，已自动切换为极速排版预览');
+        await renderWordView();
+      } else {
+        state.pptEngine = 'slide';
+        showToast('PPT 原版 PDF 加载失败，已自动切换为幻灯片预览');
+        await renderPptView();
+      }
     }
   } finally {
     if (seq === loadSeq) {
@@ -2305,9 +2463,11 @@ async function loadLocalFile(
 
     if (isLikelyWord) {
       const encoded = encodeURIComponent(cleanedPath);
-      const shouldPreloadRaw = state.wordEngine === 'docx';
+      const wantPdf = state.wordEngine === 'pdf';
+      const shouldPreloadRaw =
+        state.wordEngine === 'docx' || (wantPdf && extLower === '.docx');
       const [meta, rawBuf] = await Promise.all([
-        apiFetch(`/api/meta?path=${encoded}`),
+        apiFetch(`/api/meta?path=${encoded}${wantPdf ? '&prewarm=1' : ''}`),
         shouldPreloadRaw ? fetchBinary(`/api/raw?path=${encoded}`) : Promise.resolve(null),
       ]);
       if (seq !== loadSeq) return;
@@ -2317,28 +2477,111 @@ async function loadLocalFile(
       state.currentExt = meta.ext;
       state.currentKind = 'word';
       state.currentMtimeMs = meta.mtimeMs;
+      state.currentSize = typeof meta.size === 'number' ? meta.size : null;
+      if (hasActiveBaseline) {
+        lastKnownActivePath = meta.path;
+      }
       if (rawBuf) state.wordBuffer = rawBuf;
       else if (sameFile && options?.preserveScroll) state.wordBuffer = null;
 
       updateHeader(meta.name, meta.ext);
       updateWatchStatus();
-      if (state.wordEngine === 'pdf') {
-        await loadPdfDocument(meta.path, 'word', options?.preserveScroll ? pdfScrollTop : undefined);
+      if (wantPdf) {
+        if (meta.pdfCached) {
+          await loadPdfDocument(
+            meta.path,
+            'word',
+            options?.preserveScroll ? pdfScrollTop : undefined,
+          );
+        } else if (meta.ext === '.docx' && rawBuf) {
+          state.wordEngine = 'docx';
+          await renderWordView();
+          if (seq !== loadSeq) return;
+          showToast('已先以极速排版打开，正在后台生成原版 PDF…');
+          void fetchBinary(
+            `/api/pdf?path=${encoded}&v=${meta.mtimeMs || Date.now()}`,
+            { timeoutMs: 25000, retries: 0 },
+          )
+            .then(async (pdfBuf) => {
+              if (
+                seq !== loadSeq ||
+                state.currentPath !== meta.path ||
+                state.wordEngine !== 'docx'
+              ) {
+                return;
+              }
+              state.wordEngine = 'pdf';
+              await loadPdfDocument(meta.path, 'word', undefined, pdfBuf);
+            })
+            .catch(() => {
+              if (seq === loadSeq && state.currentPath === meta.path) {
+                showToast('原版 PDF 转换失败，已保持极速排版预览');
+              }
+            });
+        } else {
+          await loadPdfDocument(
+            meta.path,
+            'word',
+            options?.preserveScroll ? pdfScrollTop : undefined,
+          );
+        }
       } else {
         await renderWordView();
       }
     } else if (isPptPdfPreferred) {
-      const meta = await apiFetch(`/api/meta?path=${encodeURIComponent(cleanedPath)}`);
+      const meta = await apiFetch(
+        `/api/meta?path=${encodeURIComponent(cleanedPath)}`,
+      );
       if (seq !== loadSeq) return;
       state.currentPath = meta.path;
       state.currentName = meta.name;
       state.currentExt = meta.ext;
       state.currentKind = 'ppt';
       state.currentMtimeMs = meta.mtimeMs;
+      state.currentSize = typeof meta.size === 'number' ? meta.size : null;
+      if (hasActiveBaseline) {
+        lastKnownActivePath = meta.path;
+      }
       state.pptPayload = null;
       updateHeader(meta.name, meta.ext);
       updateWatchStatus();
-      await loadPdfDocument(meta.path, 'ppt', options?.preserveScroll ? pdfScrollTop : undefined);
+      if (meta.pdfCached) {
+        await loadPdfDocument(
+          meta.path,
+          'ppt',
+          options?.preserveScroll ? pdfScrollTop : undefined,
+        );
+      } else {
+        const data = await apiFetch(
+          `/api/load?path=${encodeURIComponent(meta.path)}`,
+        );
+        if (seq !== loadSeq) return;
+        state.pptEngine = 'slide';
+        renderPptPayload(data, initialSlide);
+        await renderPptView();
+        if (seq !== loadSeq) return;
+        showToast('已先以幻灯片模式打开，正在后台生成原版 PDF…');
+        void fetchBinary(
+          `/api/pdf?path=${encodeURIComponent(meta.path)}&v=${meta.mtimeMs || Date.now()}`,
+          { timeoutMs: 25000, retries: 0 },
+        )
+          .then(async (pdfBuf) => {
+            if (
+              seq !== loadSeq ||
+              state.currentPath !== meta.path ||
+              state.pptEngine !== 'slide'
+            ) {
+              return;
+            }
+            state.pptEngine = 'pdf';
+            await loadPdfDocument(meta.path, 'ppt', undefined, pdfBuf);
+          })
+          .catch(() => {
+            if (seq === loadSeq && state.currentPath === meta.path) {
+              showToast('PPT 原版 PDF 转换失败，已保持幻灯片预览');
+            }
+          });
+      }
     } else {
       const query = new URLSearchParams({
         path: cleanedPath,
@@ -2355,6 +2598,10 @@ async function loadLocalFile(
       state.currentExt = data.ext;
       state.currentKind = data.kind;
       state.currentMtimeMs = typeof data.mtimeMs === 'number' ? data.mtimeMs : null;
+      state.currentSize = typeof data.size === 'number' ? data.size : null;
+      if (hasActiveBaseline) {
+        lastKnownActivePath = data.path;
+      }
       if (Array.isArray(data.recent)) state.recent = data.recent;
 
       updateHeader(data.name, data.ext);
@@ -2388,7 +2635,7 @@ async function loadLocalFile(
     if (seq !== loadSeq) return;
 
     if (!options?.silent) {
-      connectEventStream(state.currentPath);
+      startPolling(state.currentPath);
     }
     if (options?.preserveScroll) {
       requestAnimationFrame(() => {
@@ -2796,6 +3043,13 @@ document.addEventListener('drop', (e) => {
   if (file) void handleUploadedFile(file);
 });
 
+$('btn-err-retry').addEventListener('click', () => {
+  if (state.currentPath) {
+    void loadLocalFile(state.currentPath);
+  } else {
+    void bootstrap();
+  }
+});
 elBtnErrExt.addEventListener('click', () => void triggerOpenExternal('open'));
 $('btn-err-home').addEventListener('click', () => returnHome());
 
@@ -2986,8 +3240,25 @@ async function bootstrap(): Promise<void> {
 
   updateHeader();
   showView('home');
-  connectEventStream(null);
+  startPolling(null);
   void refreshWorkspaceFiles();
 }
+
+window.addEventListener('pagehide', stopPolling);
+window.addEventListener('beforeunload', stopPolling);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    stopPolling();
+  } else {
+    stopPolling();
+    void runPollOnce();
+  }
+});
+window.addEventListener('focus', () => {
+  if (!document.hidden && !pollInFlight) {
+    stopPolling();
+    void runPollOnce();
+  }
+});
 
 void bootstrap();

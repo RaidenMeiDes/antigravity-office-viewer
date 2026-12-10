@@ -3,6 +3,9 @@
   "args": [
     "../../dist/sidecar-server.mjs"
   ],
+  "env": {
+    "NODE_USE_ENV_PROXY": "0"
+  },
   "restart_policy": "always",
   "display_name": "Office 预览",
   "description": "在反重力右侧面板直接预览 Word (.docx/.doc)、Excel (.xlsx/.xls/.csv)、PowerPoint (.pptx) 文件，支持聊天左键直开、Word 原版保真与实时热刷新。",
