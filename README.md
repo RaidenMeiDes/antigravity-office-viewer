@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" width="72" height="72" alt="Office Viewer Logo" />
   <h1>Antigravity Office Viewer</h1>
   <p><strong>Antigravity Sidecar 右侧面板 Office 文档预览与读写插件</strong></p>
-  <p>聊天左键直开右侧面板 · Word / Excel / PowerPoint 预览 · Word/PPT 原版 PDF 保真与划词检索 · Excel 局部编辑 · 实时热刷新</p>
+  <p>聊天左键直开右侧面板 · Word / Excel / PowerPoint 秒开预览 · 原版 PDF 保真与划词检索 · Excel 局部编辑 · 零连接阻塞热刷新</p>
   <p>
     <a href="https://github.com/RaidenMeiDes/antigravity-office-viewer/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RaidenMeiDes/antigravity-office-viewer/ci.yml?label=CI" height="20" alt="CI" /></a>
     <a href="https://github.com/RaidenMeiDes/antigravity-office-viewer/releases"><img src="https://img.shields.io/github/v/release/RaidenMeiDes/antigravity-office-viewer?color=2563eb" height="20" alt="Release" /></a>
@@ -54,11 +54,11 @@
 - **多格式预览与文本提取**：支持 `.docx`、`.doc`、`.xlsx`、`.xls`、`.csv`、`.pptx` 的可视化渲染与结构化 Markdown / 表格 / 演讲者备注提取。
 - **Word 双渲染引擎 & 原版 PDF 文本层**：
   - **极速前端渲染**：基于 `docx-preview` 与 `mammoth` 在浏览器侧毫秒级渲染，支持纯净阅读模式切换。
-  - **原版保真 PDF 模式**：在 Windows 下通过常驻 Microsoft Word COM Worker 将文档转为缓存 PDF，配合 `pdfjs-dist`（内置 CJK 字符映射、标准字体与透明可选中 `TextLayer`）实现与桌面端一致的分页保真预览，且支持**划词复制与原文搜索**；未安装 Word 时自动回退至纯 JS 渲染。
+  - **原版保真 PDF 模式（首屏零阻塞 + 自动回退）**：在 Windows 下通过常驻 Microsoft Word COM Worker（临时副本隔离 + 禁宏/弹窗）将文档转为缓存 PDF，配合 `pdfjs-dist`（内置 CJK 字符映射、标准字体与透明可选中 `TextLayer`）实现与桌面端一致的分页保真预览，支持**划词复制与原文搜索**；未命中缓存时先毫秒级展示极速网页排版，后台转换完成后无缝切换，超时或未安装 Word 时自动回退至纯 JS 渲染。
 - **Excel / CSV 大表与 PowerPoint 原版模式**：
   - **Excel / CSV**：多工作表切换、服务端工作簿 LRU 缓存与全表 `q=` 筛选、增量行追加与跨分页合并单元格缝合、首行冻结、数值右对齐、整行复制与一键导出 Markdown。
-  - **PowerPoint**：支持 `幻灯片` / `原版` / `大纲` 三态切换（Windows 下通过常驻 PowerPoint COM Worker 生成原版保真 PDF 并支持文本复制检索）以及演讲者备注查看。
-- **快捷交互与工作区效率增强**：全局 `Ctrl+F` 搜索上下循环跳转、`Ctrl+滚轮` / `Ctrl+=/-/0` 缩放、`localStorage` 模式偏好记忆、AI 切换文档时的双路 SSE 顶部提示横幅、项目文件夹抽屉、拖拽上传与系统默认软件打开/资源管理器定位。
+  - **PowerPoint**：支持 `幻灯片` / `原版` / `大纲` 三态切换（Windows 下通过常驻 PowerPoint COM Worker 生成原版保真 PDF 并支持文本复制检索；未缓存时先秒开幻灯片，后台生成完毕再无缝切换，失败自动回退）以及演讲者备注查看。
+- **快捷交互与工作区效率增强**：全局 `Ctrl+F` 搜索上下循环跳转、`Ctrl+滚轮` / `Ctrl+=/-/0` 缩放、`localStorage` 模式偏好记忆、**零长连接轻量短轮询热刷新**（彻底避免多页签耗尽浏览器同源 6 连接上限）与 AI 切换文档顶部提示横幅、**请求超时自动重试与一键重试恢复**、项目文件夹抽屉、拖拽上传与系统默认软件打开/资源管理器定位。
 - **AI 读写与局部编辑工具**：模型可直接分页读取文档、生成 `.docx` / `.xlsx` 文件，或在保留原有样式、列宽、边框与格式的前提下精准替换 `.docx` 文本或局部修改 `.xlsx` 单元格与公式。
 
 ---
@@ -80,7 +80,7 @@
 
 > 环境要求：Node.js `>= 22`（或已安装并启动过一次 Antigravity，安装器会自动探测客户端自带运行环境）。Windows 下如需使用 Word / PowerPoint 原版保真 PDF 模式与 `.doc` 转换，需本机安装 Microsoft Office；未安装时会自动回退至纯 JS 渲染。
 
-> **直接下载最新安装包（v2.2.0）**：前往 [GitHub Releases 最新版本](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest) 下载 `antigravity-office-viewer.zip`（直链：[antigravity-office-viewer.zip](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest/download/antigravity-office-viewer.zip)）。覆盖升级时无需退出 Antigravity，直接重新运行对应平台的安装脚本即可安全就地替换并保留历史记录。
+> **直接下载最新安装包（v2.2.1）**：前往 [GitHub Releases 最新版本](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest) 下载 `antigravity-office-viewer.zip`（直链：[antigravity-office-viewer.zip](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest/download/antigravity-office-viewer.zip)）。覆盖升级时无需退出 Antigravity，直接重新运行对应平台的安装脚本即可安全就地替换并保留历史记录。
 
 ### 方式一：发给 Agent 自动安装（推荐）
 
@@ -128,7 +128,7 @@ sh ./uninstall.sh
 flowchart LR
     CHAT["Antigravity 聊天区\nsidecar:// 专属预览链接"]
     MCP["MCP Server\noffice_read / link / write / edit"]
-    SIDECAR["Sidecar HTTP + SSE 服务\n文件监听热刷新 · 工作区扫描"]
+    SIDECAR["Sidecar HTTP 服务\n轻量短轮询热刷新 · /preload.js 桥接 · 工作区扫描"]
     UI["右侧 Web 预览面板\ndocx-preview · SheetJS · PDF.js"]
     COM["Windows Word / PPT COM Worker\n(可选 · 原版保真 PDF / .doc)"]
 
@@ -157,10 +157,10 @@ flowchart LR
 # 安装依赖
 npm install
 
-# 构建 MCP Server、Sidecar HTTP/SSE Server 与前端静态资源
+# 构建 MCP Server、Sidecar HTTP 服务与前端静态资源
 npm run build
 
-# 运行端到端测试（Windows 本机含 Word COM PDF 与 SSE 热刷新验证）
+# 运行端到端测试（Windows 本机含 Word COM PDF 与短轮询/SSE 回归验证）
 npm test
 ```
 
@@ -185,7 +185,7 @@ office-viewer/
 ├── skills/office-viewer/        # 插件配套 Skill 说明
 └── src/
     ├── mcp-server.ts            # MCP Server（office_* 工具实现）
-    ├── sidecar-server.ts        # Sidecar HTTP/SSE 服务
+    ├── sidecar-server.ts        # Sidecar HTTP 服务（轻量短轮询热刷新 + /preload.js 桥接 + 兼容 SSE）
     ├── word-pdf-worker.ts       # 常驻 Word COM -> PDF 转换 Worker
     ├── ppt-pdf-worker.ts        # 常驻 PowerPoint COM -> PDF 转换 Worker
     ├── win-helpers.ts           # 路径校验、状态持久化与系统对话框辅助
@@ -198,6 +198,12 @@ office-viewer/
 ---
 
 ## 更新日志
+
+### v2.2.1
+- **彻底解决右侧面板偶发无限转圈 / 加载不出**：新增零常驻连接 `GET /api/poll` 轻量短轮询替代前端持久 `EventSource`，彻底消除多标签 / 隐藏页签占满 Chromium HTTP/1.1 同源 6 连接上限及 Windows `fs.watch` 目录句柄泄漏问题（服务端保留 `/api/events` 兼容并设连接上限）。
+- **首屏永不阻塞与原版 PDF 自动回退**：Word / PowerPoint 偏好「原版 PDF」且未命中缓存时，先毫秒级渲染极速排版 / 幻灯片，后台异步转换 PDF 完成后无缝切入；COM 转换前对 `<= 30 MB` 文件拷贝临时副本隔离本地 Word / WPS 文件锁，禁用宏与弹窗并将单次超时缩至 `22s`，失败自动回退纯 JS 预览而非白屏报错。
+- **前端请求超时重试与一键恢复**：为 `apiFetch` / `fetchBinary` 增加 `AbortController` 超时保护与瞬断 / 502 / 503 / 504 自动重试，错误页新增「↻ 重试加载」按钮。
+- **Sidecar 宿主协议对齐与进程防崩加固**：新增 `/preload.js` 桥接 Antigravity 官方 `sidecar_sdk/preload.js`（带兜底实现），`sidecar.json` 配置 `NODE_USE_ENV_PROXY=0`；`recent.json` / `active_file.json` 并发写改为非致命容错与去重；延迟启动后异步清缓存、补充全局异常捕获与 HTTP 超时调优，并取消 `/api/meta` 无条件后台拉起 `WINWORD.EXE` 预热。
 
 ### v2.2.0
 - **原版 PDF 可选中、可检索、刷新不丢进度**：为 `pdfjs-dist` 集成透明 `TextLayer` 支持划词复制与关键词检索，按单页比例预布局消除横竖混排页滚动抖动，刷新时保留当前滚动位置。

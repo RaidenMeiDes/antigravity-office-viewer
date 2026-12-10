@@ -1,6 +1,6 @@
 {
   "name": "office-viewer",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "Antigravity Sidecar plugin for previewing, reading, and editing Office documents (.docx/.doc/.xlsx/.xls/.csv/.pptx).",
   "license": "MIT",
   "private": true,

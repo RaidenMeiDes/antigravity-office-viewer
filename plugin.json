@@ -1,8 +1,8 @@
 {
   "name": "office-viewer",
   "displayName": "Office 文档预览与读写",
-  "version": "2.2.0",
-  "description": "基于 Sidecar 右侧面板的 Office 文档预览与读写插件：聊天中左键点击专属链接即可直接在右侧打开预览 Word (.docx/.doc)、Excel (.xlsx/.xls/.csv)、PowerPoint (.pptx)，支持 Word/PPT 原版 PDF 保真与文本复制检索、Excel 局部无损编辑与大表筛选、项目文件夹抽屉及实时热刷新。",
+  "version": "2.2.1",
+  "description": "基于 Sidecar 右侧面板的 Office 文档预览与读写插件：聊天中左键点击专属链接即可直接在右侧秒开预览 Word (.docx/.doc)、Excel (.xlsx/.xls/.csv)、PowerPoint (.pptx)，支持 Word/PPT 首屏零阻塞原版 PDF 保真与失败自动回退、Excel 局部无损编辑与大表筛选、项目文件夹抽屉及零连接阻塞热刷新。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "读取这个 Word 文档并给出可左键直开的右侧预览链接",

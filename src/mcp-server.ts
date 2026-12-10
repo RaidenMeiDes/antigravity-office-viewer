@@ -25,7 +25,7 @@ import { readPptxText } from './parsers/pptx.js';
 declare const PACKAGE_VERSION: string;
 
 const SERVER_VERSION =
-  typeof PACKAGE_VERSION !== 'undefined' ? PACKAGE_VERSION : '2.2.0';
+  typeof PACKAGE_VERSION !== 'undefined' ? PACKAGE_VERSION : '2.2.1';
 
 async function main(): Promise<void> {
   const dataDir = resolveSharedDataDir();

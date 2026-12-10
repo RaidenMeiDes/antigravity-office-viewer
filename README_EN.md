@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" width="72" height="72" alt="Office Viewer Logo" />
   <h1>Antigravity Office Viewer</h1>
   <p><strong>Antigravity Sidecar plugin for previewing, reading, and editing Office documents</strong></p>
-  <p>Left-click sidecar:// links in chat · Word / Excel / PowerPoint preview · Native Word/PPT PDF with TextLayer · Surgical Excel editing · Live SSE reload</p>
+  <p>Left-click sidecar:// links in chat · Instant Word / Excel / PowerPoint preview · Non-blocking native PDF with TextLayer · Surgical Excel editing · Zero-hang live reload</p>
   <p>
     <a href="https://github.com/RaidenMeiDes/antigravity-office-viewer/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RaidenMeiDes/antigravity-office-viewer/ci.yml?label=CI" height="20" alt="CI" /></a>
     <a href="https://github.com/RaidenMeiDes/antigravity-office-viewer/releases"><img src="https://img.shields.io/github/v/release/RaidenMeiDes/antigravity-office-viewer?color=2563eb" height="20" alt="Release" /></a>
@@ -54,11 +54,11 @@
 - **Multi-format viewing & extraction**: Visual rendering and structured Markdown / table / speaker-notes extraction for `.docx`, `.doc`, `.xlsx`, `.xls`, `.csv`, and `.pptx`.
 - **Dual Word rendering engine & PDF TextLayer**:
   - **Fast web rendering**: Browser-side layout via `docx-preview` and `mammoth`, with a clean reading-mode toggle.
-  - **Native Word PDF fidelity**: On Windows, a persistent Microsoft Word COM worker converts documents to cached PDFs rendered via `pdfjs-dist` (with bundled CJK cmaps, standard fonts, and a selectable `TextLayer` for **copying and searching text**); automatically falls back to pure JS rendering when Word is unavailable.
+  - **Native Word PDF fidelity (non-blocking + auto-fallback)**: On Windows, a persistent Microsoft Word COM worker (with temp-copy lock isolation and macro/dialog suppression) converts documents to cached PDFs rendered via `pdfjs-dist` (bundled CJK cmaps, standard fonts, and selectable `TextLayer` for **copying and searching text**). When uncached, the fast web layout opens immediately while PDF conversion runs in the background and swaps in seamlessly—falling back cleanly to pure JS rendering on timeout or when Word is unavailable.
 - **Upgraded Excel / CSV & native PowerPoint PDF views**:
   - **Excel / CSV**: Multi-sheet switching, server-side workbook LRU cache & full-sheet `q=` filtering, incremental row appending with cross-page merge stitching, freeze header row, numeric alignment, row copy, and one-click Markdown export.
-  - **PowerPoint**: 3-way `Slide` / `Native PDF` / `Outline` toggle (powered on Windows by a persistent PowerPoint COM worker with selectable `TextLayer`) plus speaker notes.
-- **Shortcuts & workspace productivity**: Global `Ctrl+F` search with prev/next match cycling, `Ctrl+Wheel` / `Ctrl+=/−/0` zoom shortcuts, `localStorage` mode preferences, dual-SSE AI active-file switch banner, pinned/workspace folder drawer, recent files, drag-and-drop upload, and reliable OS open/reveal actions.
+  - **PowerPoint**: 3-way `Slide` / `Native PDF` / `Outline` toggle (powered on Windows by a persistent PowerPoint COM worker with selectable `TextLayer`; opens fast slide view immediately when PDF is uncached, swaps seamlessly once ready, and auto-falls back on failure) plus speaker notes.
+- **Shortcuts & workspace productivity**: Global `Ctrl+F` search with prev/next match cycling, `Ctrl+Wheel` / `Ctrl+=/−/0` zoom shortcuts, `localStorage` mode preferences, **zero-socket short-polling live reload** (preventing Chromium's 6-connection-per-origin HTTP/1.1 starvation), AI active-file switch banner, **request timeouts with auto-retry & one-click retry recovery**, pinned/workspace folder drawer, recent files, drag-and-drop upload, and reliable OS open/reveal actions.
 - **AI read/write & surgical edit tools**: Read paginated documents, generate styled `.docx` and `.xlsx` files, or surgically update `.docx` text and `.xlsx` cells/formulas while preserving existing formatting.
 
 ---
@@ -80,7 +80,7 @@
 
 > Requirements: Node.js `>= 22` (or Antigravity installed and launched at least once; the installer auto-detects existing Node.js or Antigravity's bundled runtime). On Windows, Microsoft Office is optional and enables native-fidelity Word/PPT PDF conversion and `.doc` support.
 
-> **Direct Download (Latest Release — v2.2.0)**: Download `antigravity-office-viewer.zip` from [GitHub Releases](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest) (direct link: [antigravity-office-viewer.zip](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest/download/antigravity-office-viewer.zip)). Re-running `install.ps1` / `install.sh` upgrades cleanly in place even while Sidecar is running and preserves existing user data.
+> **Direct Download (Latest Release — v2.2.1)**: Download `antigravity-office-viewer.zip` from [GitHub Releases](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest) (direct link: [antigravity-office-viewer.zip](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest/download/antigravity-office-viewer.zip)). Re-running `install.ps1` / `install.sh` upgrades cleanly in place even while Sidecar is running and preserves existing user data.
 
 ### Option 1: Ask an Agent to Install (Recommended)
 
@@ -128,7 +128,7 @@ Pass `--keep-data` to retain cached PDFs, recent files, and pinned folders. Unin
 flowchart LR
     CHAT["Antigravity Chat\nsidecar:// preview links"]
     MCP["MCP Server\noffice_read / link / write / edit"]
-    SIDECAR["Sidecar HTTP + SSE Server\nLive reload · Workspace scanner"]
+    SIDECAR["Sidecar HTTP Server\nShort-polling live reload · /preload.js bridge · Workspace scanner"]
     UI["Sidecar Web Viewer\ndocx-preview · SheetJS · PDF.js"]
     COM["Windows Word / PPT COM Worker\n(Optional · Native PDF / .doc)"]
 
@@ -157,7 +157,7 @@ flowchart LR
 # Install dependencies
 npm install
 
-# Build MCP Server, Sidecar HTTP/SSE Server, and browser assets
+# Build MCP Server, Sidecar HTTP Server, and browser assets
 npm run build
 
 # Run end-to-end tests
@@ -185,7 +185,7 @@ office-viewer/
 ├── skills/office-viewer/        # Bundled Agent skill
 └── src/
     ├── mcp-server.ts            # MCP Server (office_* tools)
-    ├── sidecar-server.ts        # Sidecar HTTP/SSE server
+    ├── sidecar-server.ts        # Sidecar HTTP server (/api/poll live reload + /preload.js bridge + SSE compat)
     ├── word-pdf-worker.ts       # Persistent Word COM -> PDF worker
     ├── ppt-pdf-worker.ts        # Persistent PowerPoint COM -> PDF worker
     ├── win-helpers.ts           # Path validation, stores, and OS dialog helpers
@@ -198,6 +198,12 @@ office-viewer/
 ---
 
 ## Changelog
+
+### v2.2.1
+- **Eliminated recurring infinite loading spinners**: Replaced persistent frontend `EventSource` connections with zero-socket `GET /api/poll` short polling, preventing hidden/multiple panes from exhausting Chromium's 6-connection-per-origin HTTP/1.1 pool or leaking Windows `fs.watch` directory handles (while keeping `/api/events` capped for compatibility).
+- **Non-blocking initial open & automatic PDF fallback**: When Word or PowerPoint `Native PDF` mode is preferred but uncached, the fast JS/slide view opens immediately while PDF generation runs in the background and swaps in seamlessly; COM workers now copy `<= 30 MB` files to a temp path to avoid Word/WPS file locks, disable macros/dialogs, enforce a `22s` timeout, and auto-fall back to pure JS rendering on failure.
+- **Fetch timeouts, auto-retry & error recovery**: Added `AbortController` timeouts and automatic transient-error retries to `apiFetch` and `fetchBinary`, plus a one-click **Retry** button (`#btn-err-retry`) on the error screen.
+- **Host protocol alignment & crash hardening**: Exposed `/preload.js` bridging Antigravity's `sidecar_sdk/preload.js` (with fallback stub), set `NODE_USE_ENV_PROXY=0` in `sidecar.json`, made `recent.json`/`active_file.json` writes non-fatal and deduplicated, deferred cache pruning until after `server.listen()`, added global `uncaughtException`/`unhandledRejection` guards and HTTP timeout tuning, and stopped unconditional `WINWORD.EXE` prewarming on `/api/meta`.
 
 ### v2.2.0
 - **Selectable & searchable native PDF (`TextLayer`)**: Bundled `pdfjs-dist` `TextLayer` for text selection, copying, and search inside Word/PPT native PDF views, added per-page aspect-ratio shell sizing for mixed portrait/landscape layouts, and preserved scroll position across refreshes.
