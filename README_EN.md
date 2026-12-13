@@ -80,7 +80,7 @@
 
 > Requirements: Node.js `>= 22` (or Antigravity installed and launched at least once; the installer auto-detects existing Node.js or Antigravity's bundled runtime). On Windows, Microsoft Office is optional and enables native-fidelity Word/PPT PDF conversion and `.doc` support.
 
-> **Direct Download (Latest Release — v2.2.1)**: Download `antigravity-office-viewer.zip` from [GitHub Releases](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest) (direct link: [antigravity-office-viewer.zip](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest/download/antigravity-office-viewer.zip)). Re-running `install.ps1` / `install.sh` upgrades cleanly in place even while Sidecar is running and preserves existing user data.
+> **Direct Download (Latest Release — v2.2.2)**: Download `antigravity-office-viewer.zip` from [GitHub Releases](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest) (direct link: [antigravity-office-viewer.zip](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest/download/antigravity-office-viewer.zip)). Re-running `install.ps1` / `install.sh` upgrades cleanly in place even while Sidecar is running and preserves existing user data.
 
 ### Option 1: Ask an Agent to Install (Recommended)
 
@@ -198,6 +198,10 @@ office-viewer/
 ---
 
 ## Changelog
+
+### v2.2.2
+- **True-scale PowerPoint `Slide` canvas & rich layout rendering**: Rebuilt slide rendering on a 1:1 logical pixel stage (`slideWidthPx × slideHeightPx`) scaled proportionally via CSS `transform: scale()`, fixing clipped text and broken proportions in narrow panes; added parsing and rendering for slide background colors/images (`<p:bg>`), theme colors (`ppt/theme/theme1.xml`), shapes/cards/rounded rectangles and lines (`p:sp` / `p:cxnSp`), bullets/italics/underline/super-subscript/spacing, table column widths and cell styles, plus large-font fallback slide titles.
+- **Sharp unzoomed native PDF rendering (HiDPI supersampling)**: Fixed blurry text and diagrams in narrow unzoomed panes by supersampling `pdfjs-dist` backing canvases (`>= 1800px` effective width / `>= 2.25×` scale, capped at `4×`, `3840px` max side, and `10M` pixels) using exact PDF.js `transform` matrices, `alpha: false`, and `imageSmoothingQuality = 'high'`, while tuning `MAX_RENDERED_PDF_CANVASES` to `8` to keep memory bounded.
 
 ### v2.2.1
 - **Eliminated recurring infinite loading spinners**: Replaced persistent frontend `EventSource` connections with zero-socket `GET /api/poll` short polling, preventing hidden/multiple panes from exhausting Chromium's 6-connection-per-origin HTTP/1.1 pool or leaking Windows `fs.watch` directory handles (while keeping `/api/events` capped for compatibility).

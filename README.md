@@ -80,7 +80,7 @@
 
 > 环境要求：Node.js `>= 22`（或已安装并启动过一次 Antigravity，安装器会自动探测客户端自带运行环境）。Windows 下如需使用 Word / PowerPoint 原版保真 PDF 模式与 `.doc` 转换，需本机安装 Microsoft Office；未安装时会自动回退至纯 JS 渲染。
 
-> **直接下载最新安装包（v2.2.1）**：前往 [GitHub Releases 最新版本](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest) 下载 `antigravity-office-viewer.zip`（直链：[antigravity-office-viewer.zip](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest/download/antigravity-office-viewer.zip)）。覆盖升级时无需退出 Antigravity，直接重新运行对应平台的安装脚本即可安全就地替换并保留历史记录。
+> **直接下载最新安装包（v2.2.2）**：前往 [GitHub Releases 最新版本](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest) 下载 `antigravity-office-viewer.zip`（直链：[antigravity-office-viewer.zip](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest/download/antigravity-office-viewer.zip)）。覆盖升级时无需退出 Antigravity，直接重新运行对应平台的安装脚本即可安全就地替换并保留历史记录。
 
 ### 方式一：发给 Agent 自动安装（推荐）
 
@@ -198,6 +198,10 @@ office-viewer/
 ---
 
 ## 更新日志
+
+### v2.2.2
+- **PowerPoint「幻灯片」真比例画布与完整版式渲染**：重构为 1:1 逻辑像素舞台（`slideWidthPx × slideHeightPx`）配合 CSS `transform: scale()` 等比自适应缩放，修复窄侧栏下文字截断、行高溢出与元素错位；新增解析并渲染幻灯片背景色/背景图（`<p:bg>`）、主题配色（`ppt/theme/theme1.xml`）、形状卡片/圆角矩形与直线/分隔线（`p:sp` / `p:cxnSp`）、项目符号/斜体/下划线/上下标与段距、表格列宽与单元格样式，以及大字号兜底标题识别。
+- **原版 PDF 低倍率超采样清晰度优化**：针对窄右侧面板未放大时文字与矢量图偏糊问题，将 `pdfjs-dist` 渲染底层画布升级为自适应 HiDPI 超采样（等效宽 `>= 1800px` / 最小 `2.25×`，上限 `4×`、`3840px` 单边与 `1000 万` 像素），改用精确 `transform` 矩阵、`alpha: false` 与 `imageSmoothingQuality = 'high'` 消除子像素拉伸模糊，并将页面画布缓存上限调为 `8` 页以平衡清晰度与内存占用。
 
 ### v2.2.1
 - **彻底解决右侧面板偶发无限转圈 / 加载不出**：新增零常驻连接 `GET /api/poll` 轻量短轮询替代前端持久 `EventSource`，彻底消除多标签 / 隐藏页签占满 Chromium HTTP/1.1 同源 6 连接上限及 Windows `fs.watch` 目录句柄泄漏问题（服务端保留 `/api/events` 兼容并设连接上限）。
