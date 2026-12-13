@@ -588,20 +588,31 @@ export const GITHUB_REPO = 'RaidenMeiDes/antigravity-office-viewer';
 export const DEFAULT_RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;
 
 /**
+ * Returns the WHATWG-normalized href when a URL points strictly to the official
+ * GitHub repository or its sub-pages; otherwise null.
+ */
+export function normalizeAllowedReleaseUrl(rawUrl: string): string | null {
+  try {
+    const u = new URL(String(rawUrl || '').trim());
+    if (u.protocol !== 'https:') return null;
+    if (u.hostname.toLowerCase() !== 'github.com') return null;
+    if (u.port || u.username || u.password) return null;
+    const repoPrefix = `/${GITHUB_REPO.toLowerCase()}`;
+    const pathnameLower = u.pathname.toLowerCase();
+    if (pathnameLower !== repoPrefix && !pathnameLower.startsWith(`${repoPrefix}/`)) {
+      return null;
+    }
+    return u.href;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Validates that a URL points strictly to the official GitHub repository or release pages.
  */
 export function isAllowedReleaseUrl(rawUrl: string): boolean {
-  try {
-    const u = new URL(rawUrl.trim());
-    if (u.protocol !== 'https:') return false;
-    if (u.hostname.toLowerCase() !== 'github.com') return false;
-    if (u.username || u.password) return false;
-    const repoPrefix = `/${GITHUB_REPO.toLowerCase()}`;
-    const pathnameLower = u.pathname.toLowerCase();
-    return pathnameLower === repoPrefix || pathnameLower.startsWith(`${repoPrefix}/`);
-  } catch {
-    return false;
-  }
+  return normalizeAllowedReleaseUrl(rawUrl) !== null;
 }
 
 function runWinPowerShellAction(
@@ -720,8 +731,8 @@ export function openExternal(
  * Opens an allowlisted GitHub repository or Release URL in the user's default browser.
  */
 export function openExternalUrl(rawUrl: string): Promise<void> {
-  const cleaned = rawUrl.trim();
-  if (!isAllowedReleaseUrl(cleaned)) {
+  const cleaned = normalizeAllowedReleaseUrl(rawUrl);
+  if (!cleaned) {
     return Promise.reject(new Error('仅允许打开官方 GitHub 仓库与 Release 页面'));
   }
 

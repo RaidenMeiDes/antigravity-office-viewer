@@ -4,7 +4,7 @@ import {
   DEFAULT_RELEASES_PAGE_URL,
   GITHUB_REPO,
   atomicWriteFileSync,
-  isAllowedReleaseUrl,
+  normalizeAllowedReleaseUrl,
 } from './win-helpers.js';
 
 export const DEFAULT_RELEASES_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
@@ -63,8 +63,12 @@ export function compareSemver(a: string, b: string): number {
     return normA ? 1 : -1;
   }
 
-  const [coreA, preA = ''] = normA.split('-', 2);
-  const [coreB, preB = ''] = normB.split('-', 2);
+  const splitPre = (v: string): [string, string] => {
+    const idx = v.indexOf('-');
+    return idx < 0 ? [v, ''] : [v.slice(0, idx), v.slice(idx + 1)];
+  };
+  const [coreA, preA] = splitPre(normA);
+  const [coreB, preB] = splitPre(normB);
   const numsA = coreA.split('.').map(Number);
   const numsB = coreB.split('.').map(Number);
   for (let i = 0; i < 3; i++) {
@@ -105,8 +109,7 @@ export function compareSemver(a: string, b: string): number {
  */
 export function sanitizeReleaseUrl(rawUrl: unknown): string {
   if (typeof rawUrl !== 'string') return DEFAULT_RELEASES_PAGE_URL;
-  const cleaned = rawUrl.trim();
-  return isAllowedReleaseUrl(cleaned) ? cleaned : DEFAULT_RELEASES_PAGE_URL;
+  return normalizeAllowedReleaseUrl(rawUrl) || DEFAULT_RELEASES_PAGE_URL;
 }
 
 /**
@@ -309,13 +312,26 @@ export class UpdateChecker {
             ? '请求超时'
             : err?.message || String(err);
         this.writeCache({
-          latestVersion: prevCache?.ok ? prevCache.latestVersion : null,
+          latestVersion: prevCache?.latestVersion ?? null,
           releaseUrl: prevCache?.releaseUrl || DEFAULT_RELEASES_PAGE_URL,
           releaseName: prevCache?.releaseName || '',
           publishedAt: prevCache?.publishedAt || null,
           checkedAt: checkedAtMs,
           ok: false,
         });
+        // Keep surfacing a previously discovered release while offline
+        if (prevCache?.latestVersion) {
+          return this.toStatus(
+            prevCache.latestVersion,
+            prevCache.releaseUrl,
+            prevCache.releaseName,
+            prevCache.publishedAt,
+            prevCache.checkedAt,
+            'cache',
+            true,
+            errMsg,
+          );
+        }
         return this.toStatus(
           null,
           DEFAULT_RELEASES_PAGE_URL,

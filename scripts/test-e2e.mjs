@@ -965,8 +965,8 @@ async function run() {
 
     console.log('ALL SIDECAR + MCP E2E ASSERTIONS PASSED!');
   } finally {
-    await new Promise((resolve) => mockReleaseServer.close(resolve));
     await stopChild(child);
+    await new Promise((resolve) => mockReleaseServer.close(resolve));
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 }

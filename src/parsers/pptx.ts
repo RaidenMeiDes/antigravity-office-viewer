@@ -129,6 +129,8 @@ interface CoordTransform {
 
 interface ImageBudget {
   usedBytes: number;
+  /** mediaPath -> data URI (or null when skipped), so shared media is encoded & budgeted once */
+  cache: Map<string, string | null>;
 }
 
 type OrderedNode = Record<string, any>;
@@ -651,13 +653,21 @@ async function readEmbeddedImageDataUri(
 
   const mediaFile = zip.file(mediaPath);
   if (!mediaFile) return undefined;
+  if (imageBudget.cache.has(mediaPath)) {
+    return imageBudget.cache.get(mediaPath) ?? undefined;
+  }
   const buf = await mediaFile.async('nodebuffer');
-  if (buf.byteLength > MAX_IMAGE_BYTES) return undefined;
-  if (imageBudget.usedBytes + buf.byteLength > MAX_TOTAL_IMAGE_BYTES) {
+  if (
+    buf.byteLength > MAX_IMAGE_BYTES ||
+    imageBudget.usedBytes + buf.byteLength > MAX_TOTAL_IMAGE_BYTES
+  ) {
+    imageBudget.cache.set(mediaPath, null);
     return undefined;
   }
   imageBudget.usedBytes += buf.byteLength;
-  return `data:${mime};base64,${buf.toString('base64')}`;
+  const dataUri = `data:${mime};base64,${buf.toString('base64')}`;
+  imageBudget.cache.set(mediaPath, dataUri);
+  return dataUri;
 }
 
 async function parseSlideBackground(
@@ -950,7 +960,7 @@ export async function loadPptxForViewer(
     scaleX: 1,
     scaleY: 1,
   };
-  const imageBudget: ImageBudget = { usedBytes: 0 };
+  const imageBudget: ImageBudget = { usedBytes: 0, cache: new Map() };
 
   const slides: PptxSlide[] = [];
   for (let i = 0; i < slidePaths.length; i++) {

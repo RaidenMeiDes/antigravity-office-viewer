@@ -487,6 +487,8 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
 
 let latestUpdateInfo: UpdateCheckResponse | null = null;
 let updateCheckInFlight = false;
+let lastUpdateCheckAt = 0;
+const UPDATE_RECHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
 function renderUpdateIndicator(info: UpdateCheckResponse, manual: boolean): void {
   latestUpdateInfo = info;
@@ -494,6 +496,9 @@ function renderUpdateIndicator(info: UpdateCheckResponse, manual: boolean): void
     elBtnMore.classList.add('has-update');
     elMenuCheckUpdate.textContent = `🔄 发现新版本 v${info.latestVersion}`;
     const dismissed = loadPrefs().dismissedUpdateVersion;
+    if (manual && dismissed === info.latestVersion) {
+      savePrefs({ dismissedUpdateVersion: undefined });
+    }
     if (manual || dismissed !== info.latestVersion) {
       elUpdateBannerText.textContent = `发现新版本 v${info.latestVersion}（当前 v${info.currentVersion}）`;
       elUpdateBannerText.title = info.releaseName || `v${info.latestVersion}`;
@@ -529,6 +534,7 @@ async function runUpdateCheck(manual: boolean): Promise<void> {
       retries: 0,
     })) as UpdateCheckResponse;
     if (res && typeof res.currentVersion === 'string') {
+      lastUpdateCheckAt = Date.now();
       renderUpdateIndicator(res, manual);
     }
   } catch {
@@ -1448,10 +1454,11 @@ async function renderPdfPageShell(
   shell.style.width = `${cssWidth}px`;
   shell.style.height = `${cssHeight}px`;
 
-  // Supersample narrow unzoomed panes (>=1800px width, >=2.25x, capped at 3840px / 10MP)
+  // Supersample only when the pane is narrow (>=1800 backing px); at wide/zoomed widths
+  // render near native DPR to avoid multi-hundred-MB canvas memory.
   const minWidthScale = cssWidth > 0 ? 1800 / cssWidth : 2;
-  let outputScale = Math.max(rawDpr * 1.5, 2.25, minWidthScale);
-  outputScale = Math.min(outputScale, 4);
+  let outputScale = Math.max(rawDpr, minWidthScale);
+  outputScale = Math.min(outputScale, Math.max(rawDpr, 4));
 
   const maxDim = Math.max(cssWidth, cssHeight);
   if (maxDim * outputScale > 3840) {
@@ -3221,7 +3228,6 @@ $('btn-update-dismiss').addEventListener('click', () => {
 
 elMenuCheckUpdate.addEventListener('click', () => {
   elMoreMenu.classList.add('hidden');
-  savePrefs({ dismissedUpdateVersion: undefined });
   showToast('正在检查更新…');
   void runUpdateCheck(true);
 });
@@ -3590,6 +3596,9 @@ document.addEventListener('visibilitychange', () => {
   } else {
     stopPolling();
     void runPollOnce();
+    if (Date.now() - lastUpdateCheckAt > UPDATE_RECHECK_INTERVAL_MS) {
+      void runUpdateCheck(false);
+    }
   }
 });
 window.addEventListener('focus', () => {
