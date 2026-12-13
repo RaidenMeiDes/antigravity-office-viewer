@@ -80,7 +80,7 @@
 
 > Requirements: Node.js `>= 22` (or Antigravity installed and launched at least once; the installer auto-detects existing Node.js or Antigravity's bundled runtime). On Windows, Microsoft Office is optional and enables native-fidelity Word/PPT PDF conversion and `.doc` support.
 
-> **Direct Download (Latest Release — v2.2.2)**: Download `antigravity-office-viewer.zip` from [GitHub Releases](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest) (direct link: [antigravity-office-viewer.zip](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest/download/antigravity-office-viewer.zip)). Re-running `install.ps1` / `install.sh` upgrades cleanly in place even while Sidecar is running and preserves existing user data.
+> **Direct Download (Latest Release — v2.3.0)**: Download `antigravity-office-viewer.zip` from [GitHub Releases](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest) (direct link: [antigravity-office-viewer.zip](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest/download/antigravity-office-viewer.zip)). Re-running `install.ps1` / `install.sh` upgrades cleanly in place even while Sidecar is running and preserves existing user data.
 
 ### Option 1: Ask an Agent to Install (Recommended)
 
@@ -199,6 +199,11 @@ office-viewer/
 ---
 
 ## Changelog
+
+### v2.3.0
+- **Non-blocking GitHub release check & one-click upgrade prompt**: Added `GET /api/update-check` (with 24h disk cache, 2h failure backoff, 3.5s timeout, and selective `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` CONNECT tunneling) plus allowlisted `POST /api/open-release`; added a dismissible top update banner (with one-click copy upgrade prompt & Release link) and manual "Check for Updates" menu entry in the Sidecar pane (disableable via `OFFICE_VIEWER_DISABLE_UPDATE_CHECK=1`).
+- **PowerPoint slideMaster/slideLayout inheritance, media deduplication & title weight fidelity**: Parsed and inherited `slideLayout` / `slideMaster` backgrounds (including `<p:bgRef>`), placeholder boxes/default styles, and decorative shapes/images respecting `showMasterSp`; removed forced bold on titles in favor of explicit `b="0"`/`b="1"` and inherited defaults; introduced `payload.media` (`bgImageId`/`imageId`) so shared backgrounds and logos are encoded and transferred once.
+- **Bounded native PDF canvas memory & robustness fixes**: Render at native DPR in wide/zoomed panes to prevent multi-page canvas memory spikes while preserving narrow-pane `1800px` supersampling clarity; hardened hyphenated prerelease semver sorting, offline cache fallback, URL normalization, and centralized `resolvePackageVersion()`.
 
 ### v2.2.2
 - **True-scale PowerPoint `Slide` canvas & rich layout rendering**: Rebuilt slide rendering on a 1:1 logical pixel stage (`slideWidthPx × slideHeightPx`) scaled proportionally via CSS `transform: scale()`, fixing clipped text and broken proportions in narrow panes; added parsing and rendering for slide background colors/images (`<p:bg>`), theme colors (`ppt/theme/theme1.xml`), shapes/cards/rounded rectangles and lines (`p:sp` / `p:cxnSp`), bullets/italics/underline/super-subscript/spacing, table column widths and cell styles, plus large-font fallback slide titles.

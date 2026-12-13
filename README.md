@@ -80,7 +80,7 @@
 
 > 环境要求：Node.js `>= 22`（或已安装并启动过一次 Antigravity，安装器会自动探测客户端自带运行环境）。Windows 下如需使用 Word / PowerPoint 原版保真 PDF 模式与 `.doc` 转换，需本机安装 Microsoft Office；未安装时会自动回退至纯 JS 渲染。
 
-> **直接下载最新安装包（v2.2.2）**：前往 [GitHub Releases 最新版本](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest) 下载 `antigravity-office-viewer.zip`（直链：[antigravity-office-viewer.zip](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest/download/antigravity-office-viewer.zip)）。覆盖升级时无需退出 Antigravity，直接重新运行对应平台的安装脚本即可安全就地替换并保留历史记录。
+> **直接下载最新安装包（v2.3.0）**：前往 [GitHub Releases 最新版本](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest) 下载 `antigravity-office-viewer.zip`（直链：[antigravity-office-viewer.zip](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest/download/antigravity-office-viewer.zip)）。覆盖升级时无需退出 Antigravity，直接重新运行对应平台的安装脚本即可安全就地替换并保留历史记录。
 
 ### 方式一：发给 Agent 自动安装（推荐）
 
@@ -199,6 +199,11 @@ office-viewer/
 ---
 
 ## 更新日志
+
+### v2.3.0
+- **非阻塞 GitHub 新版本提醒与一键复制升级指令**：Sidecar 服务端新增带 24 小时磁盘缓存、2 小时失败退避、3.5 秒超时与专用 `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` 代理隧道的版本检测接口（`GET /api/update-check`）及官方仓库外链白名单接口（`POST /api/open-release`）；右侧面板新增可忽略的顶部温和更新提示条（支持一键复制 Agent 升级指令与浏览器打开 Release）及右上角 `⋯` 菜单手动「检查插件更新」入口，可通过 `OFFICE_VIEWER_DISABLE_UPDATE_CHECK=1` 关闭。
+- **PowerPoint 母版/版式继承、媒体去重与标题字重还原**：解析并继承 `slideLayout` / `slideMaster` 背景（含 `<p:bgRef>`）、占位框坐标与默认样式及遵循 `showMasterSp` 的装饰性形状/图片；移除标题强制加粗，按原稿 `b="0"`/`b="1"` 与母版样式还原字重；引入 `payload.media` 媒体去重表（`bgImageId`/`imageId`），跨页共用底图与 Logo 仅编码并传输一次。
+- **原版 PDF 内存上限优化与工程健壮性加固**：宽窗或放大状态改为按原生 DPR 渲染，避免多页缓存时画布显存暴涨（保持窄窗 1800px 超采样清晰度）；修复带连字符预发布语义化版本比较、断网缓存回退与网址标准化校验，并通过 `resolvePackageVersion()` 统一读取包版本号。
 
 ### v2.2.2
 - **PowerPoint「幻灯片」真比例画布与完整版式渲染**：重构为 1:1 逻辑像素舞台（`slideWidthPx × slideHeightPx`）配合 CSS `transform: scale()` 等比自适应缩放，修复窄侧栏下文字截断、行高溢出与元素错位；新增解析并渲染幻灯片背景色/背景图（`<p:bg>`）、主题配色（`ppt/theme/theme1.xml`）、形状卡片/圆角矩形与直线/分隔线（`p:sp` / `p:cxnSp`）、项目符号/斜体/下划线/上下标与段距、表格列宽与单元格样式，以及大字号兜底标题识别。
