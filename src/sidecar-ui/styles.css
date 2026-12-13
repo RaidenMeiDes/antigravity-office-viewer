@@ -877,24 +877,51 @@ mark.doc-hit.doc-hit-active {
   display: flex;
   align-items: center;
   justify-content: center;
+  overflow: hidden;
 }
 
 .ppt-canvas {
   position: relative;
   width: 100%;
-  max-width: 960px;
-  max-height: 100%;
   background: #ffffff;
   color: #0f172a;
   border-radius: 8px;
   box-shadow: 0 4px 18px rgba(0, 0, 0, 0.16);
   overflow: hidden;
+  flex-shrink: 0;
+}
+
+.ppt-stage {
+  position: relative;
+  transform-origin: 0 0;
+  background-color: #ffffff;
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  overflow: hidden;
+  line-height: 1.18;
+  font-family: "Microsoft YaHei", "PingFang SC", Arial, sans-serif;
 }
 
 .ppt-el {
   position: absolute;
+  overflow: visible;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+.ppt-el-text {
+  display: flex;
+  flex-direction: column;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.ppt-el-shape {
+  pointer-events: none;
+}
+
+.ppt-el-img {
   overflow: hidden;
-  padding: 4px;
 }
 
 .ppt-el-title {
@@ -904,13 +931,19 @@ mark.doc-hit.doc-hit-active {
 .ppt-el table {
   border-collapse: collapse;
   width: 100%;
-  font-size: 11px;
+  height: 100%;
+  table-layout: fixed;
+  font-size: 10.5pt;
+  line-height: 1.25;
 }
 
 .ppt-el th,
 .ppt-el td {
   border: 1px solid #cbd5e1;
-  padding: 3px 6px;
+  padding: 4px 6px;
+  vertical-align: middle;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .ppt-notes-panel {

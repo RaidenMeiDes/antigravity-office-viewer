@@ -1178,8 +1178,8 @@ const stageResizeObserver = new ResizeObserver(() => {
       if (pptResizeTimer !== null) window.clearTimeout(pptResizeTimer);
       pptResizeTimer = window.setTimeout(() => {
         pptResizeTimer = null;
-        renderCurrentSlide();
-      }, 80);
+        rescalePptStage();
+      }, 40);
     }
   }
 });
@@ -2205,6 +2205,31 @@ async function loadUploadedExcelSheet(
   }
 }
 
+function rescalePptStage(): void {
+  const payload = state.pptPayload;
+  if (!payload) return;
+  const wrap = elPptCanvas.parentElement;
+  const availW = Math.max(200, wrap?.clientWidth || elPptView.clientWidth - 20);
+  const availH = Math.max(120, wrap?.clientHeight || elPptView.clientHeight - 70);
+  const ratio = payload.aspectRatio || 16 / 9;
+
+  let dispW = availW;
+  let dispH = dispW / ratio;
+  if (dispH > availH) {
+    dispH = availH;
+    dispW = dispH * ratio;
+  }
+
+  elPptCanvas.style.width = `${Math.round(dispW)}px`;
+  elPptCanvas.style.height = `${Math.round(dispH)}px`;
+
+  const stageEl = elPptCanvas.querySelector('.ppt-stage') as HTMLElement | null;
+  if (stageEl) {
+    const logicalW = payload.slideWidthPx || 960;
+    stageEl.style.transform = `scale(${dispW / logicalW})`;
+  }
+}
+
 function renderCurrentSlide(): void {
   const payload = state.pptPayload;
   if (!payload || !payload.slides || payload.slides.length === 0) return;
@@ -2220,43 +2245,163 @@ function renderCurrentSlide(): void {
   elPptOutlineMode.classList.toggle('hidden', !isOutline);
   updatePptEngineButtons();
 
-  elPptCanvas.style.aspectRatio = String(payload.aspectRatio || 16 / 9);
   elPptCanvas.innerHTML = '';
+  const logicalW = payload.slideWidthPx || 960;
+  const logicalH =
+    payload.slideHeightPx || Math.round(logicalW / (payload.aspectRatio || 16 / 9));
 
-  const baseScale = Math.max(0.55, Math.min(1.1, elPptCanvas.clientWidth / 760));
+  const stageEl = document.createElement('div');
+  stageEl.className = 'ppt-stage';
+  stageEl.style.width = `${logicalW}px`;
+  stageEl.style.height = `${logicalH}px`;
+  if (slide.bgColor) {
+    stageEl.style.backgroundColor = slide.bgColor;
+  }
+  if (slide.bgImageDataUri) {
+    stageEl.style.backgroundImage = `url("${slide.bgImageDataUri}")`;
+  }
 
   for (const el of slide.elements) {
     const box = document.createElement('div');
-    box.className = `ppt-el${el.isTitle ? ' ppt-el-title' : ''}`;
     box.style.left = `${el.x}%`;
     box.style.top = `${el.y}%`;
     box.style.width = `${el.w}%`;
     box.style.height = `${el.h}%`;
 
-    if (el.type === 'image') {
+    if (el.type === 'shape') {
+      box.className = 'ppt-el ppt-el-shape';
+      if (el.prstGeom === 'line') {
+        const strokeW = Math.max(1, el.strokeWidthPx || 1);
+        const strokeClr = el.strokeColor || '#94a3b8';
+        const borderStyle =
+          el.strokeDash === 'dash' || el.strokeDash === 'lgDash'
+            ? 'dashed'
+            : el.strokeDash === 'dot'
+              ? 'dotted'
+              : 'solid';
+        if (el.h < 0.35) {
+          box.style.top = `calc(${el.y}% - ${strokeW / 2}px)`;
+          box.style.height = '0px';
+          box.style.borderTop = `${strokeW}px ${borderStyle} ${strokeClr}`;
+        } else if (el.w < 0.35) {
+          box.style.left = `calc(${el.x}% - ${strokeW / 2}px)`;
+          box.style.width = '0px';
+          box.style.borderLeft = `${strokeW}px ${borderStyle} ${strokeClr}`;
+        } else {
+          const x1 = el.flipH ? '100' : '0';
+          const y1 = el.flipV ? '100' : '0';
+          const x2 = el.flipH ? '0' : '100';
+          const y2 = el.flipV ? '0' : '100';
+          const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+          svg.setAttribute('viewBox', '0 0 100 100');
+          svg.setAttribute('preserveAspectRatio', 'none');
+          svg.style.width = '100%';
+          svg.style.height = '100%';
+          svg.style.display = 'block';
+          svg.style.overflow = 'visible';
+          const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+          line.setAttribute('x1', x1);
+          line.setAttribute('y1', y1);
+          line.setAttribute('x2', x2);
+          line.setAttribute('y2', y2);
+          line.setAttribute('stroke', strokeClr);
+          line.setAttribute('stroke-width', String(strokeW));
+          line.setAttribute('vector-effect', 'non-scaling-stroke');
+          svg.appendChild(line);
+          box.appendChild(svg);
+        }
+      } else {
+        if (el.fillColor) box.style.backgroundColor = el.fillColor;
+        if (el.strokeColor) {
+          const borderStyle =
+            el.strokeDash === 'dash' || el.strokeDash === 'lgDash' ? 'dashed' : 'solid';
+          box.style.border = `${Math.max(1, el.strokeWidthPx || 1)}px ${borderStyle} ${el.strokeColor}`;
+        }
+        if (el.prstGeom === 'roundRect') box.style.borderRadius = '8px';
+        else if (el.prstGeom === 'ellipse') box.style.borderRadius = '50%';
+      }
+    } else if (el.type === 'image') {
+      box.className = 'ppt-el ppt-el-img';
       const img = document.createElement('img');
       img.src = el.dataUri;
       img.style.width = '100%';
       img.style.height = '100%';
-      img.style.objectFit = 'contain';
+      img.style.objectFit = 'fill';
+      img.style.display = 'block';
       box.appendChild(img);
     } else if (el.type === 'table') {
+      box.className = 'ppt-el ppt-el-table';
       const table = document.createElement('table');
-      el.rows.forEach((row: string[], idx: number) => {
+      if (Array.isArray(el.colWidthsPct) && el.colWidthsPct.length > 0) {
+        const colgroup = document.createElement('colgroup');
+        for (const pct of el.colWidthsPct) {
+          const col = document.createElement('col');
+          col.style.width = `${pct}%`;
+          colgroup.appendChild(col);
+        }
+        table.appendChild(colgroup);
+      }
+      el.rows.forEach((row: string[], rIdx: number) => {
         const tr = document.createElement('tr');
-        row.forEach((cell: string) => {
-          const cellEl = document.createElement(idx === 0 ? 'th' : 'td');
+        row.forEach((cell: string, cIdx: number) => {
+          const cellEl = document.createElement(rIdx === 0 ? 'th' : 'td');
           cellEl.textContent = cell;
+          cellEl.style.whiteSpace = 'pre-wrap';
+          const cs = el.cellStyles?.[rIdx]?.[cIdx];
+          if (cs) {
+            if (cs.bg) cellEl.style.backgroundColor = cs.bg;
+            if (cs.color) cellEl.style.color = cs.color;
+            if (cs.bold) cellEl.style.fontWeight = '700';
+            if (cs.italic) cellEl.style.fontStyle = 'italic';
+            if (cs.fontSizePt) cellEl.style.fontSize = `${cs.fontSizePt}pt`;
+            if (cs.align === 'ctr') cellEl.style.textAlign = 'center';
+            else if (cs.align === 'r') cellEl.style.textAlign = 'right';
+            else if (cs.align === 'l') cellEl.style.textAlign = 'left';
+            if (cs.borderColor) cellEl.style.borderColor = cs.borderColor;
+          }
           tr.appendChild(cellEl);
         });
         table.appendChild(tr);
       });
       box.appendChild(table);
     } else if (el.type === 'text') {
+      box.className = `ppt-el ppt-el-text${el.isTitle ? ' ppt-el-title' : ''}`;
+      if (el.fillColor) box.style.backgroundColor = el.fillColor;
+      if (el.strokeColor) {
+        box.style.border = `${Math.max(1, el.strokeWidthPx || 1)}px solid ${el.strokeColor}`;
+      }
+      if (el.prstGeom === 'roundRect') box.style.borderRadius = '8px';
+      else if (el.prstGeom === 'ellipse') box.style.borderRadius = '50%';
+
+      if (el.insetsPx) {
+        box.style.padding = `${el.insetsPx.top}px ${el.insetsPx.right}px ${el.insetsPx.bottom}px ${el.insetsPx.left}px`;
+      }
+      if (el.valign === 'ctr') box.style.justifyContent = 'center';
+      else if (el.valign === 'b') box.style.justifyContent = 'flex-end';
+      else box.style.justifyContent = 'flex-start';
+
       for (const p of el.paragraphs) {
         const pEl = document.createElement('div');
         if (p.align === 'ctr') pEl.style.textAlign = 'center';
         else if (p.align === 'r') pEl.style.textAlign = 'right';
+        else if (p.align === 'just') pEl.style.textAlign = 'justify';
+        if (p.spaceBeforePt) pEl.style.marginTop = `${p.spaceBeforePt}pt`;
+        if (p.spaceAfterPt) pEl.style.marginBottom = `${p.spaceAfterPt}pt`;
+        if (p.lineSpacingPt) pEl.style.lineHeight = `${p.lineSpacingPt}pt`;
+        else if (p.lineSpacingPct) pEl.style.lineHeight = String(p.lineSpacingPct);
+        if (p.marginLeftPx) pEl.style.paddingLeft = `${p.marginLeftPx}px`;
+        if (p.indentPx) pEl.style.textIndent = `${p.indentPx}px`;
+
+        if (p.bullet) {
+          const bulletSpan = document.createElement('span');
+          bulletSpan.textContent = `${p.bullet} `;
+          const firstRun = p.runs.find((r: any) => r.text !== '\n');
+          if (firstRun?.color) bulletSpan.style.color = firstRun.color;
+          const pt = firstRun?.fontSizePt || (el.isTitle ? 24 : 14);
+          bulletSpan.style.fontSize = `${pt}pt`;
+          pEl.appendChild(bulletSpan);
+        }
+
         for (const run of p.runs) {
           if (run.text === '\n') {
             pEl.appendChild(document.createElement('br'));
@@ -2265,16 +2410,28 @@ function renderCurrentSlide(): void {
           const span = document.createElement('span');
           span.textContent = run.text;
           if (run.bold || el.isTitle) span.style.fontWeight = '700';
+          if (run.italic) span.style.fontStyle = 'italic';
+          if (run.underline) span.style.textDecoration = 'underline';
           if (run.color) span.style.color = run.color;
-          const pt = run.fontSizePt || (el.isTitle ? 24 : 14);
-          span.style.fontSize = `${Math.max(10, Math.round(pt * baseScale))}px`;
+          const basePt = run.fontSizePt || (el.isTitle ? 24 : 14);
+          if (run.baseline) {
+            span.style.fontSize = `${+(basePt * 0.68).toFixed(2)}pt`;
+            span.style.verticalAlign = run.baseline > 0 ? 'super' : 'sub';
+            span.style.lineHeight = '0';
+          } else {
+            span.style.fontSize = `${basePt}pt`;
+          }
           pEl.appendChild(span);
         }
         box.appendChild(pEl);
       }
     }
-    elPptCanvas.appendChild(box);
+    stageEl.appendChild(box);
   }
+
+  elPptCanvas.appendChild(stageEl);
+  rescalePptStage();
+  requestAnimationFrame(() => rescalePptStage());
 
   elPptNotesText.textContent = slide.notes || '(本页无演讲者备注)';
   elPptNotesPanel.classList.toggle('hidden', !state.pptShowNotes);
@@ -2284,7 +2441,7 @@ function renderCurrentSlide(): void {
   });
 
   if (!isOutline && state.searchQuery.trim()) {
-    highlightTextInElement(elPptCanvas, state.searchQuery, false);
+    highlightTextInElement(stageEl, state.searchQuery, false);
     if (state.pptShowNotes) {
       highlightTextInElement(elPptNotesText, state.searchQuery, false);
     }

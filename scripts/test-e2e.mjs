@@ -129,7 +129,17 @@ async function createMinimalPptx(outPath) {
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
   <p:cSld>
+    <p:bg><p:bgPr><a:solidFill><a:srgbClr val="F8FAFC"/></a:solidFill></p:bgPr></p:bg>
     <p:spTree>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="10" name="CardBg"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+        <p:spPr><a:xfrm><a:off x="457200" y="1400000"/><a:ext cx="8229600" cy="1400000"/></a:xfrm><a:prstGeom prst="roundRect"/><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:ln w="9525"><a:solidFill><a:srgbClr val="E2E8F0"/></a:solidFill></a:ln></p:spPr>
+        <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr/></a:p></p:txBody>
+      </p:sp>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="11" name="AccentBar"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+        <p:spPr><a:xfrm><a:off x="457200" y="1400000"/><a:ext cx="0" cy="1400000"/></a:xfrm><a:prstGeom prst="line"/><a:noFill/><a:ln w="47625"><a:solidFill><a:srgbClr val="D95D39"/></a:solidFill></a:ln></p:spPr>
+      </p:sp>
       <p:sp>
         <p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
         <p:spPr><a:xfrm><a:off x="457200" y="274638"/><a:ext cx="8229600" cy="1143000"/></a:xfrm></p:spPr>
@@ -141,7 +151,7 @@ async function createMinimalPptx(outPath) {
         <p:sp>
           <p:nvSpPr><p:cNvPr id="4" name="InlineOrder"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
           <p:spPr><a:xfrm><a:off x="4572000" y="0"/><a:ext cx="4572000" cy="1028700"/></a:xfrm></p:spPr>
-          <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>第</a:t></a:r><a:fld id="{1}" type="slidenum"><a:t>1</a:t></a:fld><a:r><a:t>节</a:t></a:r><a:br/><a:r><a:t>第二行</a:t></a:r></a:p></p:txBody>
+          <p:txBody><a:bodyPr lIns="0" tIns="0" rIns="0" bIns="0"/><a:lstStyle/><a:p><a:pPr><a:buChar char="•"/></a:pPr><a:r><a:t>第</a:t></a:r><a:fld id="{1}" type="slidenum"><a:t>1</a:t></a:fld><a:r><a:rPr i="1"/><a:t>节</a:t></a:r><a:br/><a:r><a:t>第二行</a:t></a:r></a:p></p:txBody>
         </p:sp>
       </p:grpSp>
       <p:pic>
@@ -648,7 +658,14 @@ async function run() {
       { headers },
     ).then((r) => r.json());
     assert.equal(loadedPptx.kind, 'ppt');
+    assert.equal(loadedPptx.slideWidthPx, 960);
+    assert.equal(loadedPptx.slideHeightPx, 540);
+    assert.equal(loadedPptx.slides[0].bgColor, '#F8FAFC');
     assert.equal(loadedPptx.slides[0].title, '季度汇报');
+    const shapes = loadedPptx.slides[0].elements.filter((el) => el.type === 'shape');
+    assert.equal(shapes.length, 2, 'Expected roundRect card shape + accent line shape');
+    const accentLine = shapes.find((el) => el.prstGeom === 'line');
+    assert.ok(accentLine && accentLine.w === 0 && accentLine.strokeColor === '#D95D39');
     // EMF image must NOT be embedded as image/png
     const images = loadedPptx.slides[0].elements.filter((el) => el.type === 'image');
     assert.equal(images.length, 0, 'Unsupported .emf media must not be embedded as image/png');
@@ -657,6 +674,9 @@ async function run() {
       (el) => el.type === 'text' && !el.isTitle,
     );
     assert.ok(groupedText, 'Expected grouped text element');
+    assert.equal(groupedText.paragraphs[0].bullet, '•');
+    assert.equal(groupedText.insetsPx.top, 0);
+    assert.ok(groupedText.paragraphs[0].runs.some((r) => r.italic));
     assert.ok(
       Math.abs(groupedText.x - 35) < 0.5,
       `Expected group-transformed x ≈ 35%, got ${groupedText.x}`,
