@@ -168,7 +168,7 @@ interface ViewerState {
 }
 
 const MAX_READING_CACHE_ENTRIES = 8;
-const MAX_RENDERED_PDF_CANVASES = 12;
+const MAX_RENDERED_PDF_CANVASES = 8;
 
 const urlParams = new URLSearchParams(window.location.search);
 const boot = readBootConfig();
@@ -1314,7 +1314,8 @@ async function renderPdfPageShell(
   shell: HTMLElement,
   targetCssWidth: number,
 ): Promise<void> {
-  const widthKey = String(Math.round(targetCssWidth));
+  const rawDpr = window.devicePixelRatio || 1;
+  const widthKey = `${Math.round(targetCssWidth)}@${Math.round(rawDpr * 100)}`;
   if (shell.dataset.renderedWidth === widthKey && shell.querySelector('canvas')) {
     return;
   }
@@ -1335,8 +1336,9 @@ async function renderPdfPageShell(
 
   const baseVp = page.getViewport({ scale: 1 });
   const cssScale = targetCssWidth / baseVp.width;
-  const cssWidth = Math.round(baseVp.width * cssScale);
-  const cssHeight = Math.round(baseVp.height * cssScale);
+  const cssViewport = page.getViewport({ scale: cssScale });
+  const cssWidth = Math.round(cssViewport.width);
+  const cssHeight = Math.round(cssViewport.height);
 
   const prevHeight = parseFloat(shell.style.height || '0') || 0;
   if (prevHeight > 0 && Math.abs(prevHeight - cssHeight) > 2) {
@@ -1347,8 +1349,23 @@ async function renderPdfPageShell(
   shell.style.width = `${cssWidth}px`;
   shell.style.height = `${cssHeight}px`;
 
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const viewport = page.getViewport({ scale: cssScale * dpr });
+  // Supersample narrow unzoomed panes (>=1800px width, >=2.25x, capped at 3840px / 10MP)
+  const minWidthScale = cssWidth > 0 ? 1800 / cssWidth : 2;
+  let outputScale = Math.max(rawDpr * 1.5, 2.25, minWidthScale);
+  outputScale = Math.min(outputScale, 4);
+
+  const maxDim = Math.max(cssWidth, cssHeight);
+  if (maxDim * outputScale > 3840) {
+    outputScale = 3840 / maxDim;
+  }
+  const maxPixels = 10_000_000;
+  if (cssWidth * cssHeight * outputScale * outputScale > maxPixels) {
+    outputScale = Math.sqrt(maxPixels / (cssWidth * cssHeight));
+  }
+  outputScale = Math.max(1, outputScale);
+
+  const backingWidth = Math.max(1, Math.round(cssWidth * outputScale));
+  const backingHeight = Math.max(1, Math.round(cssHeight * outputScale));
 
   let canvas = shell.querySelector('canvas') as HTMLCanvasElement | null;
   if (!canvas) {
@@ -1356,13 +1373,31 @@ async function renderPdfPageShell(
     canvas.className = 'pdf-page-canvas';
     shell.prepend(canvas);
   }
-  canvas.width = Math.max(1, Math.floor(viewport.width));
-  canvas.height = Math.max(1, Math.floor(viewport.height));
+  canvas.width = backingWidth;
+  canvas.height = backingHeight;
 
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { alpha: false });
   if (!ctx) return;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, backingWidth, backingHeight);
 
-  const renderTask = page.render({ canvasContext: ctx, canvas, viewport });
+  const transform = [
+    backingWidth / cssViewport.width,
+    0,
+    0,
+    backingHeight / cssViewport.height,
+    0,
+    0,
+  ];
+  const renderTask = page.render({
+    canvasContext: ctx,
+    canvas,
+    viewport: cssViewport,
+    transform,
+    background: '#ffffff',
+  });
   activePdfRenderTasks.set(pageNum, renderTask);
   try {
     await renderTask.promise;
@@ -1382,7 +1417,6 @@ async function renderPdfPageShell(
       tlDiv.style.setProperty('--scale-round-x', '1px');
       tlDiv.style.setProperty('--scale-round-y', '1px');
 
-      const cssViewport = page.getViewport({ scale: cssScale });
       const textLayer = new pdfEngine.TextLayer({
         textContentSource: page.streamTextContent(),
         container: tlDiv,
