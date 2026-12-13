@@ -254,7 +254,7 @@ function stopChild(child) {
   });
 }
 
-function startSidecarServer(token) {
+function startSidecarServer(token, extraEnv = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(
       'node',
@@ -264,7 +264,10 @@ function startSidecarServer(token) {
         `--data-dir=${dataDir}`,
         `--token=${token}`,
       ],
-      { stdio: ['ignore', 'pipe', 'pipe'] },
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, ...extraEnv },
+      },
     );
     let stderr = '';
     const timer = setTimeout(() => {
@@ -487,7 +490,27 @@ async function run() {
   }
 
   // 5. Sidecar HTTP + Security + PDF + SSE verification
-  const { child, port } = await startSidecarServer(token);
+  let mockReleasePayload = {
+    tag_name: 'v9.9.9',
+    html_url: 'https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/tag/v9.9.9',
+    name: 'v9.9.9 Test Release',
+    published_at: '2026-12-13T12:00:00Z',
+    draft: false,
+    prerelease: false,
+  };
+  let mockReleaseHits = 0;
+  const mockReleaseServer = http.createServer((_req, res) => {
+    mockReleaseHits += 1;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(mockReleasePayload));
+  });
+  await new Promise((resolve) => mockReleaseServer.listen(0, '127.0.0.1', resolve));
+  const mockReleaseAddr = mockReleaseServer.address();
+  const mockReleasePort = typeof mockReleaseAddr === 'object' && mockReleaseAddr ? mockReleaseAddr.port : 0;
+
+  const { child, port } = await startSidecarServer(token, {
+    OFFICE_VIEWER_UPDATE_API_URL: `http://127.0.0.1:${mockReleasePort}/releases/latest`,
+  });
   const baseUrl = `http://127.0.0.1:${port}`;
   const headers = { 'X-Sidecar-Token': token };
 
@@ -523,6 +546,58 @@ async function run() {
 
     const loopbackUi = await fetch(`${baseUrl}/ui.html`);
     assert.equal(loopbackUi.status, 200, 'Loopback /ui.html must return 200 for Antigravity Sidecar host');
+    const loopbackUiHtml = await loopbackUi.text();
+    assert.ok(loopbackUiHtml.includes('id="update-banner"'), 'UI HTML must include #update-banner');
+    assert.ok(loopbackUiHtml.includes('id="btn-update-copy"'), 'UI HTML must include #btn-update-copy');
+    assert.ok(loopbackUiHtml.includes('id="btn-update-open"'), 'UI HTML must include #btn-update-open');
+    assert.ok(loopbackUiHtml.includes('id="menu-check-update"'), 'UI HTML must include #menu-check-update');
+
+    // Update-check & allowlisted open-release verification
+    const unauthUpdate = await fetch(`${baseUrl}/api/update-check`);
+    assert.equal(unauthUpdate.status, 401, '/api/update-check must enforce Sidecar token');
+
+    const update1 = await fetch(`${baseUrl}/api/update-check`, { headers }).then((r) => r.json());
+    assert.equal(update1.enabled, true);
+    assert.equal(update1.hasUpdate, true);
+    assert.equal(update1.latestVersion, '9.9.9');
+    assert.equal(
+      update1.releaseUrl,
+      'https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/tag/v9.9.9',
+    );
+    assert.ok(update1.upgradePrompt.includes('v9.9.9'));
+    const hitsAfterFirst = mockReleaseHits;
+    assert.ok(hitsAfterFirst >= 1, 'Expected update check to query mock GitHub endpoint');
+
+    const update2 = await fetch(`${baseUrl}/api/update-check`, { headers }).then((r) => r.json());
+    assert.equal(update2.source, 'cache', 'Second update check within TTL must use cache');
+    assert.equal(mockReleaseHits, hitsAfterFirst, 'Cached update check must not trigger network call');
+
+    const updateForced = await fetch(`${baseUrl}/api/update-check?force=1`, { headers }).then((r) => r.json());
+    assert.equal(updateForced.source, 'network', 'force=1 must bypass disk cache');
+    assert.equal(mockReleaseHits, hitsAfterFirst + 1, 'force=1 must query network once');
+
+    mockReleasePayload = {
+      ...mockReleasePayload,
+      tag_name: 'v2.0.0',
+      html_url: 'https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/tag/v2.0.0',
+    };
+    const updateOlder = await fetch(`${baseUrl}/api/update-check?force=1`, { headers }).then((r) => r.json());
+    assert.equal(updateOlder.hasUpdate, false, 'Older release tag must not set hasUpdate=true');
+    assert.equal(updateOlder.latestVersion, '2.0.0');
+
+    for (const badUrl of [
+      'https://evil.example.com/',
+      'file:///C:/Windows/win.ini',
+      'javascript:alert(1)',
+    ]) {
+      const badOpenRelease = await fetch(`${baseUrl}/api/open-release`, {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: badUrl }),
+      });
+      assert.equal(badOpenRelease.status, 400, `/api/open-release must reject ${badUrl}`);
+    }
+    console.log('Verified /api/update-check caching, semver comparison & /api/open-release allowlist');
 
     // Security 4: /api/open-external rejects .exe & UNC paths
     const badExtOpen = await fetch(`${baseUrl}/api/open-external`, {
@@ -890,6 +965,7 @@ async function run() {
 
     console.log('ALL SIDECAR + MCP E2E ASSERTIONS PASSED!');
   } finally {
+    await new Promise((resolve) => mockReleaseServer.close(resolve));
     await stopChild(child);
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

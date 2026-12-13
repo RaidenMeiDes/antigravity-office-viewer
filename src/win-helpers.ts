@@ -582,6 +582,89 @@ export function openFileDialog(): Promise<string | null> {
 }
 
 /**
+ * Official GitHub repository & Release allowlist constants for update notifications.
+ */
+export const GITHUB_REPO = 'RaidenMeiDes/antigravity-office-viewer';
+export const DEFAULT_RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;
+
+/**
+ * Validates that a URL points strictly to the official GitHub repository or release pages.
+ */
+export function isAllowedReleaseUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl.trim());
+    if (u.protocol !== 'https:') return false;
+    if (u.hostname.toLowerCase() !== 'github.com') return false;
+    if (u.username || u.password) return false;
+    const repoPrefix = `/${GITHUB_REPO.toLowerCase()}`;
+    const pathnameLower = u.pathname.toLowerCase();
+    return pathnameLower === repoPrefix || pathnameLower.startsWith(`${repoPrefix}/`);
+  } catch {
+    return false;
+  }
+}
+
+function runWinPowerShellAction(
+  script: string,
+  extraEnv: Record<string, string>,
+  errorPrefix: string,
+): Promise<void> {
+  const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+  const candidatePs = path.join(
+    sysRoot,
+    'System32',
+    'WindowsPowerShell',
+    'v1.0',
+    'powershell.exe',
+  );
+  const psExe = fs.existsSync(candidatePs) ? candidatePs : 'powershell.exe';
+
+  return new Promise<void>((resolve, reject) => {
+    execFile(
+      psExe,
+      ['-NoProfile', '-STA', '-Command', script],
+      {
+        env: { ...process.env, ...extraEnv },
+        encoding: 'utf8',
+        timeout: 10000,
+        windowsHide: true,
+      },
+      (err, _stdout, stderr) => {
+        if (err) {
+          const detail = (stderr || '').trim() || err.message;
+          reject(new Error(`${errorPrefix}: ${detail}`));
+          return;
+        }
+        resolve();
+      },
+    );
+  });
+}
+
+function spawnDetachedOpen(cmd: string, args: string[]): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const child = spawn(cmd, args, {
+      detached: true,
+      stdio: 'ignore',
+    });
+    let settled = false;
+    child.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+    child.unref();
+    setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    }, 150);
+  });
+}
+
+/**
  * Opens a file in the system default application or reveals it in the system file manager.
  */
 export function openExternal(
@@ -589,16 +672,6 @@ export function openExternal(
   action: 'open' | 'reveal' = 'open',
 ): Promise<void> {
   if (process.platform === 'win32') {
-    const sysRoot = process.env.SystemRoot || 'C:\\Windows';
-    const candidatePs = path.join(
-      sysRoot,
-      'System32',
-      'WindowsPowerShell',
-      'v1.0',
-      'powershell.exe',
-    );
-    const psExe = fs.existsSync(candidatePs) ? candidatePs : 'powershell.exe';
-
     const script =
       action === 'reveal'
         ? `
@@ -626,62 +699,52 @@ export function openExternal(
           [void][System.Diagnostics.Process]::Start($psi)
         `;
 
-    return new Promise<void>((resolve, reject) => {
-      execFile(
-        psExe,
-        ['-NoProfile', '-STA', '-Command', script],
-        {
-          env: { ...process.env, OFFICE_TARGET_PATH: filePath },
-          encoding: 'utf8',
-          timeout: 10000,
-          windowsHide: true,
-        },
-        (err, _stdout, stderr) => {
-          if (err) {
-            const detail = (stderr || '').trim() || err.message;
-            reject(
-              new Error(
-                action === 'reveal'
-                  ? `定位文件失败: ${detail}`
-                  : `系统默认软件打开失败: ${detail}`,
-              ),
-            );
-            return;
-          }
-          resolve();
-        },
-      );
-    });
+    return runWinPowerShellAction(
+      script,
+      { OFFICE_TARGET_PATH: filePath },
+      action === 'reveal' ? '定位文件失败' : '系统默认软件打开失败',
+    );
   }
 
-  return new Promise<void>((resolve, reject) => {
-    const cmd = process.platform === 'darwin' ? 'open' : 'xdg-open';
-    const args =
-      process.platform === 'darwin'
-        ? action === 'reveal'
-          ? ['-R', filePath]
-          : [filePath]
-        : [action === 'reveal' ? path.dirname(filePath) : filePath];
+  const cmd = process.platform === 'darwin' ? 'open' : 'xdg-open';
+  const args =
+    process.platform === 'darwin'
+      ? action === 'reveal'
+        ? ['-R', filePath]
+        : [filePath]
+      : [action === 'reveal' ? path.dirname(filePath) : filePath];
+  return spawnDetachedOpen(cmd, args);
+}
 
-    const child = spawn(cmd, args, {
-      detached: true,
-      stdio: 'ignore',
-    });
-    let settled = false;
-    child.on('error', (err) => {
-      if (!settled) {
-        settled = true;
-        reject(err);
-      }
-    });
-    child.unref();
-    setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        resolve();
-      }
-    }, 150);
-  });
+/**
+ * Opens an allowlisted GitHub repository or Release URL in the user's default browser.
+ */
+export function openExternalUrl(rawUrl: string): Promise<void> {
+  const cleaned = rawUrl.trim();
+  if (!isAllowedReleaseUrl(cleaned)) {
+    return Promise.reject(new Error('仅允许打开官方 GitHub 仓库与 Release 页面'));
+  }
+
+  if (process.platform === 'win32') {
+    const script = `
+      $ErrorActionPreference = 'Stop'
+      $target = $env:OFFICE_TARGET_URL
+      if (-not $target) { throw "URL 为空" }
+      $psi = New-Object System.Diagnostics.ProcessStartInfo
+      $psi.FileName = $target
+      $psi.UseShellExecute = $true
+      $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Normal
+      [void][System.Diagnostics.Process]::Start($psi)
+    `;
+    return runWinPowerShellAction(
+      script,
+      { OFFICE_TARGET_URL: cleaned },
+      '打开更新页面失败',
+    );
+  }
+
+  const cmd = process.platform === 'darwin' ? 'open' : 'xdg-open';
+  return spawnDetachedOpen(cmd, [cleaned]);
 }
 
 const DOCX_MAGIC = Buffer.from([0x50, 0x4b]);

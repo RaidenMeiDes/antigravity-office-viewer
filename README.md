@@ -148,6 +148,7 @@ flowchart LR
 | :--- | :--- |
 | `OFFICE_VIEWER_DATA_DIR` | 自定义共享数据目录（用于存储最近打开列表、固定文件夹与 PDF 缓存） |
 | `SKIP_WORD_PDF_TEST=1` | 运行端到端测试时跳过依赖本机 Microsoft Word COM 的 PDF 转换用例（适用于无 Word 的 CI 环境） |
+| `OFFICE_VIEWER_DISABLE_UPDATE_CHECK=1` | 禁用 Sidecar 后台自动检查 GitHub Releases 新版本（设为 `1` 或 `true` 时生效） |
 | `~/.gemini/config/plugins/office-viewer/` | 插件程序与构建产物安装目录 |
 | `~/.gemini/antigravity/plugin_data/office-viewer/` | 最近打开记录、固定项目文件夹与 Word PDF 缓存目录 |
 

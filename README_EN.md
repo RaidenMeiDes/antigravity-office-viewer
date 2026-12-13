@@ -148,6 +148,7 @@ flowchart LR
 | :--- | :--- |
 | `OFFICE_VIEWER_DATA_DIR` | Overrides the shared data directory (recent files, pinned folders, PDF cache) |
 | `SKIP_WORD_PDF_TEST=1` | Skips Microsoft Word COM PDF assertions during `npm test` (used in headless CI) |
+| `OFFICE_VIEWER_DISABLE_UPDATE_CHECK=1` | Disables Sidecar background GitHub Releases update checks (set to `1` or `true`) |
 | `~/.gemini/config/plugins/office-viewer/` | Plugin installation and built `dist/` directory |
 | `~/.gemini/antigravity/plugin_data/office-viewer/` | Recent files, pinned workspace folders, and Word PDF cache |
 

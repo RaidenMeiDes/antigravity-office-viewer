@@ -17,6 +17,21 @@ interface ViewerPrefs {
   wordEngine?: WordEngine;
   pptEngine?: PptEngine;
   excelFreezeHeader?: boolean;
+  dismissedUpdateVersion?: string;
+}
+
+interface UpdateCheckResponse {
+  enabled: boolean;
+  currentVersion: string;
+  latestVersion: string | null;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  releaseName: string;
+  publishedAt: string | null;
+  checkedAt: string | null;
+  upgradePrompt: string;
+  source: 'disabled' | 'cache' | 'network' | 'fallback';
+  error?: string;
 }
 
 interface PdfMatchEntry {
@@ -309,7 +324,11 @@ const elSearchPrev = $('btn-search-prev');
 const elSearchNext = $('btn-search-next');
 const elActiveBanner = $('active-banner');
 const elActiveBannerText = $('active-banner-text');
+const elUpdateBanner = $('update-banner');
+const elUpdateBannerText = $('update-banner-text');
 const elMoreMenu = $('more-menu');
+const elBtnMore = $('btn-more');
+const elMenuCheckUpdate = $('menu-check-update');
 const elMenuZoomRow = $('menu-zoom-row');
 const elMenuReveal = $('menu-reveal');
 const elMenuWatch = $('menu-watch');
@@ -439,6 +458,86 @@ function showToast(msg: string): void {
     toast.classList.add('hidden');
     toastTimer = null;
   }, 2200);
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', 'true');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+let latestUpdateInfo: UpdateCheckResponse | null = null;
+let updateCheckInFlight = false;
+
+function renderUpdateIndicator(info: UpdateCheckResponse, manual: boolean): void {
+  latestUpdateInfo = info;
+  if (info.hasUpdate && info.latestVersion) {
+    elBtnMore.classList.add('has-update');
+    elMenuCheckUpdate.textContent = `🔄 发现新版本 v${info.latestVersion}`;
+    const dismissed = loadPrefs().dismissedUpdateVersion;
+    if (manual || dismissed !== info.latestVersion) {
+      elUpdateBannerText.textContent = `发现新版本 v${info.latestVersion}（当前 v${info.currentVersion}）`;
+      elUpdateBannerText.title = info.releaseName || `v${info.latestVersion}`;
+      elUpdateBanner.classList.remove('hidden');
+    }
+    if (manual) {
+      showToast(`发现新版本 v${info.latestVersion}`);
+    }
+    return;
+  }
+
+  elBtnMore.classList.remove('has-update');
+  elUpdateBanner.classList.add('hidden');
+  elMenuCheckUpdate.textContent = `🔄 检查插件更新 (v${info.currentVersion})`;
+  if (manual) {
+    if (!info.enabled) {
+      showToast(`已关闭自动检查更新 (当前 v${info.currentVersion})`);
+    } else if (info.error) {
+      showToast('检查更新失败（无法连接 GitHub）');
+    } else {
+      showToast(`当前已是最新版本 (v${info.currentVersion})`);
+    }
+  }
+}
+
+async function runUpdateCheck(manual: boolean): Promise<void> {
+  if (updateCheckInFlight) return;
+  updateCheckInFlight = true;
+  try {
+    const url = manual ? '/api/update-check?force=1' : '/api/update-check';
+    const res = (await apiFetch(url, {
+      timeoutMs: 6000,
+      retries: 0,
+    })) as UpdateCheckResponse;
+    if (res && typeof res.currentVersion === 'string') {
+      renderUpdateIndicator(res, manual);
+    }
+  } catch {
+    if (manual) {
+      showToast('检查更新失败，请稍后重试');
+    }
+  } finally {
+    updateCheckInFlight = false;
+  }
 }
 
 function applyThemeVars(vars: Record<string, string>): void {
@@ -3083,6 +3182,50 @@ $('btn-active-dismiss').addEventListener('click', () => {
   hideActiveBanner();
 });
 
+// Plugin update reminder controls
+$('btn-update-copy').addEventListener('click', () => {
+  const prompt = latestUpdateInfo?.upgradePrompt || '';
+  void copyTextToClipboard(prompt).then((ok) => {
+    showToast(
+      ok
+        ? '已复制升级指令，发送给 Antigravity 即可自动覆盖升级'
+        : '复制失败，请手动复制或点击「查看更新」',
+    );
+  });
+});
+
+$('btn-update-open').addEventListener('click', () => {
+  const targetUrl =
+    latestUpdateInfo?.releaseUrl ||
+    'https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest';
+  void apiFetch('/api/open-release', {
+    method: 'POST',
+    body: JSON.stringify({ url: targetUrl }),
+    timeoutMs: 8000,
+    retries: 0,
+  })
+    .then(() => {
+      showToast('已在浏览器中打开更新页面');
+    })
+    .catch(() => {
+      window.open(targetUrl, '_blank', 'noopener,noreferrer');
+    });
+});
+
+$('btn-update-dismiss').addEventListener('click', () => {
+  elUpdateBanner.classList.add('hidden');
+  if (latestUpdateInfo?.latestVersion) {
+    savePrefs({ dismissedUpdateVersion: latestUpdateInfo.latestVersion });
+  }
+});
+
+elMenuCheckUpdate.addEventListener('click', () => {
+  elMoreMenu.classList.add('hidden');
+  savePrefs({ dismissedUpdateVersion: undefined });
+  showToast('正在检查更新…');
+  void runUpdateCheck(true);
+});
+
 function executeSearchQuery(q: string): void {
   state.searchQuery = q;
   if (state.currentKind === 'excel') {
@@ -3410,6 +3553,10 @@ document.addEventListener('keydown', (e) => {
 });
 
 async function bootstrap(): Promise<void> {
+  window.setTimeout(() => {
+    void runUpdateCheck(false);
+  }, 1500);
+
   const requestedPath =
     boot.initialPath || urlParams.get('path') || urlParams.get('file') || '';
   const requestedSheet = boot.initialSheet || urlParams.get('sheet') || undefined;

@@ -298,6 +298,58 @@ html, body {
   flex-shrink: 0;
 }
 
+/* Plugin Update Reminder Banner */
+.update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 5px 10px;
+  background: rgba(16, 185, 129, 0.09);
+  border-bottom: 1px solid rgba(16, 185, 129, 0.3);
+  flex-shrink: 0;
+}
+
+.update-banner-text {
+  font-size: 12px;
+  color: var(--fg);
+  min-width: 0;
+  flex: 1 1 160px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.update-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.menu-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 2px 4px;
+}
+
+#btn-more {
+  position: relative;
+}
+
+#btn-more.has-update::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #10b981;
+  box-shadow: 0 0 0 1.5px var(--bg);
+}
+
 /* More Popover Menu */
 .more-menu {
   position: fixed;

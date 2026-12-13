@@ -14,8 +14,10 @@ import {
   assertFileSizeLimit,
   cleanupStaleUploads,
   convertDocToDocx,
+  isAllowedReleaseUrl,
   isUncPath,
   openExternal,
+  openExternalUrl,
   openFileDialog,
   openFolderDialog,
   pruneCacheDir,
@@ -23,11 +25,16 @@ import {
   resolveSharedDataDir,
   scanOfficeFilesInFoldersAsync,
 } from './win-helpers.js';
+import { UpdateChecker } from './update-checker.js';
 import { WordPdfWorker } from './word-pdf-worker.js';
 import { PptPdfWorker } from './ppt-pdf-worker.js';
 import { loadDocxForViewer } from './parsers/docx.js';
 import { loadSheetPage } from './parsers/xlsx.js';
 import { loadPptxForViewer } from './parsers/pptx.js';
+
+declare const PACKAGE_VERSION: string;
+const SERVER_VERSION =
+  typeof PACKAGE_VERSION !== 'undefined' ? PACKAGE_VERSION : '2.2.2';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIND_HOST = '127.0.0.1';
@@ -305,6 +312,7 @@ async function main(): Promise<void> {
   const recentStore = new RecentFilesStore(dataDir);
   const folderStore = new PinnedFoldersStore(dataDir);
   const activeStore = new ActiveFileStore(dataDir);
+  const updateChecker = new UpdateChecker(dataDir, SERVER_VERSION);
   const pdfWorker = new WordPdfWorker();
   const pptPdfWorker = new PptPdfWorker();
   let pendingPrewarmTimer: NodeJS.Timeout | null = null;
@@ -1038,6 +1046,29 @@ async function main(): Promise<void> {
         return;
       }
 
+      if (req.method === 'GET' && pathname === '/api/update-check') {
+        const force =
+          urlObj.searchParams.get('force') === '1' ||
+          urlObj.searchParams.get('force') === 'true';
+        const status = await updateChecker.check({ force });
+        sendJson(res, 200, status);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/open-release') {
+        const body = await readJsonBody(req);
+        const rawUrl = String(body?.url || '').trim();
+        if (!rawUrl || !isAllowedReleaseUrl(rawUrl)) {
+          sendJson(res, 400, {
+            error: '仅允许打开官方 GitHub 仓库或 Release 页面链接',
+          });
+          return;
+        }
+        await openExternalUrl(rawUrl);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
       // Lightweight zero-socket conditional polling endpoint (replaces persistent SSE in UI)
       if (req.method === 'GET' && pathname === '/api/poll') {
         const targetParam = (urlObj.searchParams.get('path') || '').trim();
@@ -1346,6 +1377,10 @@ async function main(): Promise<void> {
         cleanupStaleUploads(tmpUploadsDir);
       } catch {}
     }, 2000).unref?.();
+    setTimeout(() => {
+      if (shuttingDown) return;
+      void updateChecker.check().catch(() => {});
+    }, 3500).unref?.();
   });
 }
 

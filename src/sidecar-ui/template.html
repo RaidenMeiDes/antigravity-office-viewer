@@ -72,6 +72,16 @@
         </div>
       </div>
 
+      <!-- Plugin Update Reminder Banner -->
+      <div id="update-banner" class="update-banner hidden">
+        <span id="update-banner-text" class="update-banner-text"></span>
+        <div class="update-banner-actions">
+          <button id="btn-update-copy" class="btn btn-sm btn-primary" type="button" title="复制升级指令并粘贴发送给 Antigravity 即可自动覆盖升级">复制升级指令</button>
+          <button id="btn-update-open" class="btn btn-sm" type="button" title="在浏览器中查看 GitHub Release 更新日志">查看更新</button>
+          <button id="btn-update-dismiss" class="icon-btn" type="button" title="忽略此版本提醒">✕</button>
+        </div>
+      </div>
+
       <!-- Compact More Menu Popover -->
       <div id="more-menu" class="more-menu hidden">
         <div id="menu-zoom-row" class="menu-row hidden">
@@ -87,6 +97,8 @@
         <button id="menu-reveal" class="menu-item hidden" type="button">📁 在资源管理器中定位</button>
         <button id="menu-watch" class="menu-item hidden" type="button">● 实时监听：开</button>
         <button id="menu-home" class="menu-item" type="button">⌂ 返回首页 / 拖入文件</button>
+        <div class="menu-divider"></div>
+        <button id="menu-check-update" class="menu-item" type="button">🔄 检查插件更新</button>
       </div>
 
       <input id="file-input" type="file" accept=".docx,.doc,.xlsx,.xls,.csv,.pptx" class="hidden" />
