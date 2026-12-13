@@ -22,6 +22,7 @@ import {
   openFolderDialog,
   pruneCacheDir,
   resolveLocalPath,
+  resolvePackageVersion,
   resolveSharedDataDir,
   scanOfficeFilesInFoldersAsync,
 } from './win-helpers.js';
@@ -33,8 +34,9 @@ import { loadSheetPage } from './parsers/xlsx.js';
 import { loadPptxForViewer } from './parsers/pptx.js';
 
 declare const PACKAGE_VERSION: string;
-const SERVER_VERSION =
-  typeof PACKAGE_VERSION !== 'undefined' ? PACKAGE_VERSION : '2.2.2';
+const SERVER_VERSION = resolvePackageVersion(
+  typeof PACKAGE_VERSION !== 'undefined' ? PACKAGE_VERSION : undefined,
+);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIND_HOST = '127.0.0.1';

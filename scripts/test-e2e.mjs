@@ -27,11 +27,13 @@ async function createMinimalPptx(outPath) {
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
   <Default Extension="xml" ContentType="application/xml"/>
   <Default Extension="emf" ContentType="image/x-emf"/>
+  <Default Extension="png" ContentType="image/png"/>
   <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
   <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
   <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
   <Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
   <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+  <Override PartName="/ppt/slides/slide2.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
   <Override PartName="/ppt/notesSlides/notesSlide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"/>
 </Types>`,
   );
@@ -47,7 +49,7 @@ async function createMinimalPptx(outPath) {
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
   <p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId2"/></p:sldMasterIdLst>
-  <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+  <p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId4"/></p:sldIdLst>
   <p:sldSz cx="9144000" cy="5143500"/>
   <p:notesSz cx="6858000" cy="9144000"/>
 </p:presentation>`,
@@ -59,6 +61,7 @@ async function createMinimalPptx(outPath) {
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
   <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>
   <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
 </Relationships>`,
   );
   zip.file(
@@ -113,8 +116,19 @@ async function createMinimalPptx(outPath) {
   zip.file(
     'ppt/slideLayouts/slideLayout1.xml',
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" type="blank">
-  <p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" type="titleOnly">
+  <p:cSld>
+    <p:bg><p:bgPr><a:solidFill><a:srgbClr val="EEF2FF"/></a:solidFill></p:bgPr></p:bg>
+    <p:spTree>
+      <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+      <p:grpSpPr/>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="2" name="LayoutTitle"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+        <p:spPr><a:xfrm><a:off x="914400" y="457200"/><a:ext cx="7315200" cy="914400"/></a:xfrm></p:spPr>
+        <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Click to edit title</a:t></a:r></a:p></p:txBody>
+      </p:sp>
+    </p:spTree>
+  </p:cSld>
 </p:sldLayout>`,
   );
   zip.file(
@@ -159,6 +173,11 @@ async function createMinimalPptx(outPath) {
         <p:blipFill><a:blip r:embed="rId2"/></p:blipFill>
         <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm></p:spPr>
       </p:pic>
+      <p:pic>
+        <p:nvPicPr><p:cNvPr id="7" name="SharedLogo1"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+        <p:blipFill><a:blip r:embed="rId4"/></p:blipFill>
+        <p:spPr><a:xfrm><a:off x="8229600" y="0"/><a:ext cx="457200" cy="457200"/></a:xfrm></p:spPr>
+      </p:pic>
       <p:graphicFrame>
         <p:nvGraphicFramePr><p:cNvPr id="6" name="Table"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>
         <p:xfrm><a:off x="457200" y="3000000"/><a:ext cx="8000000" cy="1200000"/></p:xfrm>
@@ -178,9 +197,47 @@ async function createMinimalPptx(outPath) {
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/>
   <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/vector1.emf"/>
   <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/logo.png"/>
 </Relationships>`,
   );
   zip.file('ppt/media/vector1.emf', Buffer.from('fake-emf-binary'));
+  zip.file(
+    'ppt/media/logo.png',
+    Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+      'base64',
+    ),
+  );
+  zip.file(
+    'ppt/slides/slide2.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld>
+    <p:spTree>
+      <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+      <p:grpSpPr/>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="2" name="InheritedTitle"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+        <p:spPr/>
+        <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr sz="2400" b="0"/><a:t>继承页标题</a:t></a:r></a:p></p:txBody>
+      </p:sp>
+      <p:pic>
+        <p:nvPicPr><p:cNvPr id="3" name="SharedLogo2"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+        <p:blipFill><a:blip r:embed="rId2"/></p:blipFill>
+        <p:spPr><a:xfrm><a:off x="8229600" y="0"/><a:ext cx="457200" cy="457200"/></a:xfrm></p:spPr>
+      </p:pic>
+    </p:spTree>
+  </p:cSld>
+</p:sld>`,
+  );
+  zip.file(
+    'ppt/slides/_rels/slide2.xml.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/logo.png"/>
+</Relationships>`,
+  );
   zip.file(
     'ppt/notesSlides/notesSlide1.xml',
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -741,9 +798,20 @@ async function run() {
     assert.equal(shapes.length, 2, 'Expected roundRect card shape + accent line shape');
     const accentLine = shapes.find((el) => el.prstGeom === 'line');
     assert.ok(accentLine && accentLine.w === 0 && accentLine.strokeColor === '#D95D39');
-    // EMF image must NOT be embedded as image/png
+    // EMF image must NOT be embedded, while valid PNGs are deduplicated via payload.media + imageId
     const images = loadedPptx.slides[0].elements.filter((el) => el.type === 'image');
-    assert.equal(images.length, 0, 'Unsupported .emf media must not be embedded as image/png');
+    assert.equal(images.length, 1, 'Expected only the PNG image (unsupported .emf skipped)');
+    assert.equal(Object.keys(loadedPptx.media || {}).length, 1, 'Shared PNG must be stored once in payload.media');
+    assert.ok(loadedPptx.media[images[0].imageId]?.startsWith('data:image/png;base64,'));
+    const slide2 = loadedPptx.slides[1];
+    assert.ok(slide2, 'Expected slide 2');
+    assert.equal(slide2.bgColor, '#EEF2FF', 'Slide 2 must inherit background from slideLayout1');
+    const title2 = slide2.elements.find((el) => el.type === 'text' && el.isTitle);
+    assert.ok(title2, 'Expected inherited title on slide 2');
+    assert.ok(Math.abs(title2.x - 10) < 0.5 && Math.abs(title2.w - 80) < 0.5, 'Expected inherited title x=10%, w=80% from layout');
+    assert.equal(title2.paragraphs[0].runs[0].bold, false, 'Title with b="0" must preserve bold=false');
+    const img2 = slide2.elements.find((el) => el.type === 'image');
+    assert.equal(img2?.imageId, images[0].imageId, 'Slide 2 shared logo must reuse the same imageId');
     // Group child x should be transformed: gx(10%) + (4572000/9144000)*gcx(50%) = 35%
     const groupedText = loadedPptx.slides[0].elements.find(
       (el) => el.type === 'text' && !el.isTitle,

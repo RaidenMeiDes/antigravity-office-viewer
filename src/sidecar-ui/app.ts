@@ -2390,6 +2390,9 @@ function renderCurrentSlide(): void {
   const logicalH =
     payload.slideHeightPx || Math.round(logicalW / (payload.aspectRatio || 16 / 9));
 
+  const resolveMediaUri = (id?: string, legacyUri?: string): string | undefined =>
+    (id && payload.media?.[id]) || legacyUri;
+
   const stageEl = document.createElement('div');
   stageEl.className = 'ppt-stage';
   stageEl.style.width = `${logicalW}px`;
@@ -2397,8 +2400,9 @@ function renderCurrentSlide(): void {
   if (slide.bgColor) {
     stageEl.style.backgroundColor = slide.bgColor;
   }
-  if (slide.bgImageDataUri) {
-    stageEl.style.backgroundImage = `url("${slide.bgImageDataUri}")`;
+  const bgUri = resolveMediaUri(slide.bgImageId, slide.bgImageDataUri);
+  if (bgUri) {
+    stageEl.style.backgroundImage = `url("${bgUri}")`;
   }
 
   for (const el of slide.elements) {
@@ -2461,9 +2465,11 @@ function renderCurrentSlide(): void {
         else if (el.prstGeom === 'ellipse') box.style.borderRadius = '50%';
       }
     } else if (el.type === 'image') {
+      const imgUri = resolveMediaUri(el.imageId, el.dataUri);
+      if (!imgUri) continue;
       box.className = 'ppt-el ppt-el-img';
       const img = document.createElement('img');
-      img.src = el.dataUri;
+      img.src = imgUri;
       img.style.width = '100%';
       img.style.height = '100%';
       img.style.objectFit = 'fill';
@@ -2549,7 +2555,8 @@ function renderCurrentSlide(): void {
           }
           const span = document.createElement('span');
           span.textContent = run.text;
-          if (run.bold || el.isTitle) span.style.fontWeight = '700';
+          if (run.bold === true) span.style.fontWeight = '700';
+          else if (run.bold === false) span.style.fontWeight = '400';
           if (run.italic) span.style.fontStyle = 'italic';
           if (run.underline) span.style.textDecoration = 'underline';
           if (run.color) span.style.color = run.color;

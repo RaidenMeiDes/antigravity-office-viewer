@@ -1,5 +1,8 @@
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import path from 'node:path';
+import tls from 'node:tls';
 import {
   DEFAULT_RELEASES_PAGE_URL,
   GITHUB_REPO,
@@ -11,6 +14,7 @@ export const DEFAULT_RELEASES_API_URL = `https://api.github.com/repos/${GITHUB_R
 const SUCCESS_TTL_MS = 24 * 60 * 60 * 1000;
 const FAILURE_BACKOFF_MS = 2 * 60 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 3500;
+const MAX_UPDATE_RESPONSE_BYTES = 512 * 1024;
 
 export interface UpdateStatus {
   enabled: boolean;
@@ -118,6 +122,328 @@ export function sanitizeReleaseUrl(rawUrl: unknown): string {
 export function buildUpgradePrompt(targetVersion: string | null): string {
   const versionPart = targetVersion ? `v${targetVersion}，` : '';
   return `请帮我升级已安装的 Antigravity Office Viewer 插件到最新版本（${versionPart}仓库：https://github.com/${GITHUB_REPO} ）。请先阅读 README.md 和 docs/INSTALL_AGENT.md，下载最新源码或 Release 包并运行统一安装脚本完成就地覆盖升级，保留已有数据、最近记录和其他插件，不要强制关闭当前客户端；完成后核对 .office-viewer-install.json 版本号并告诉我结果。`;
+}
+
+function stripPortFromHostPattern(entry: string): string {
+  const trimmed = entry.trim().toLowerCase();
+  if (trimmed.startsWith('[')) {
+    const closeIdx = trimmed.indexOf(']');
+    if (closeIdx > 0) return trimmed.slice(1, closeIdx);
+  }
+  const colonIdx = trimmed.indexOf(':');
+  return colonIdx > 0 ? trimmed.slice(0, colonIdx) : trimmed;
+}
+
+/**
+ * Checks whether a hostname matches a NO_PROXY list.
+ */
+export function isNoProxyMatch(
+  hostname: string,
+  noProxyRaw: string | undefined,
+): boolean {
+  if (!noProxyRaw) return false;
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  for (const rawEntry of noProxyRaw.split(',')) {
+    const entry = rawEntry.trim();
+    if (!entry) continue;
+    if (entry === '*') return true;
+    const pattern = stripPortFromHostPattern(entry).replace(/^\.+/, '');
+    if (!pattern) continue;
+    if (host === pattern || host.endsWith(`.${pattern}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolves an HTTP/HTTPS proxy URL exclusively for outbound update-check requests.
+ */
+export function resolveProxyUrl(
+  targetUrl: URL,
+  env: NodeJS.ProcessEnv = process.env,
+): URL | null {
+  const host = targetUrl.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (host === '127.0.0.1' || host === 'localhost' || host === '::1') {
+    return null;
+  }
+  if (isNoProxyMatch(targetUrl.hostname, env.NO_PROXY || env.no_proxy)) {
+    return null;
+  }
+
+  const rawProxy =
+    targetUrl.protocol === 'https:'
+      ? env.HTTPS_PROXY ||
+        env.https_proxy ||
+        env.ALL_PROXY ||
+        env.all_proxy ||
+        env.HTTP_PROXY ||
+        env.http_proxy
+      : env.HTTP_PROXY || env.http_proxy || env.ALL_PROXY || env.all_proxy;
+
+  const trimmed = (rawProxy || '').trim();
+  if (!trimmed) return null;
+  const normalized = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)
+    ? trimmed
+    : `http://${trimmed}`;
+  try {
+    const parsed = new URL(normalized);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function createAbortError(message = '请求超时'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+function buildProxyAuthHeader(proxyUrl: URL): string | undefined {
+  if (!proxyUrl.username && !proxyUrl.password) return undefined;
+  const user = decodeURIComponent(proxyUrl.username);
+  const pass = decodeURIComponent(proxyUrl.password);
+  return `Basic ${Buffer.from(`${user}:${pass}`, 'utf-8').toString('base64')}`;
+}
+
+function readJsonIncomingMessage(
+  res: http.IncomingMessage,
+  maxBytes: number,
+): Promise<any> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    res.on('data', (chunk: Buffer) => {
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        settled = true;
+        res.destroy();
+        reject(new Error('更新检查响应体积超出限制'));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    res.on('end', () => {
+      if (settled) return;
+      try {
+        const text = Buffer.concat(chunks).toString('utf-8');
+        resolve(JSON.parse(text));
+      } catch (err) {
+        reject(err);
+      }
+    });
+    res.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+  });
+}
+
+async function fetchJsonDirect(
+  targetUrl: URL,
+  headers: Record<string, string>,
+  timeoutMs: number,
+): Promise<any> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(targetUrl.href, {
+      method: 'GET',
+      headers,
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const text = await res.text();
+    if (Buffer.byteLength(text, 'utf-8') > MAX_UPDATE_RESPONSE_BYTES) {
+      throw new Error('更新检查响应体积超出限制');
+    }
+    return JSON.parse(text);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchJsonWithOptionalProxy(
+  targetUrl: URL,
+  headers: Record<string, string>,
+  timeoutMs: number,
+  redirectDepth = 0,
+): Promise<any> {
+  const proxyUrl = resolveProxyUrl(targetUrl);
+  if (!proxyUrl) {
+    return fetchJsonDirect(targetUrl, headers, timeoutMs);
+  }
+
+  const deadline = Date.now() + timeoutMs;
+  const proxyPort =
+    Number(proxyUrl.port) || (proxyUrl.protocol === 'https:' ? 443 : 80);
+  const proxyAuth = buildProxyAuthHeader(proxyUrl);
+  const proxyTransport = proxyUrl.protocol === 'https:' ? https : http;
+
+  type ProxyResponse = {
+    statusCode: number;
+    location?: string;
+    jsonPromise?: Promise<any>;
+  };
+
+  const result = await new Promise<ProxyResponse>((resolve, reject) => {
+    let settled = false;
+    let proxyReq: http.ClientRequest | null = null;
+    let targetReq: http.ClientRequest | null = null;
+    let rawSocket: import('node:net').Socket | null = null;
+    let tlsSocket: tls.TLSSocket | null = null;
+
+    const remainingMs = Math.max(1, deadline - Date.now());
+    const cleanupSockets = () => {
+      try {
+        proxyReq?.destroy();
+      } catch {}
+      try {
+        targetReq?.destroy();
+      } catch {}
+      try {
+        tlsSocket?.destroy();
+      } catch {}
+      try {
+        rawSocket?.destroy();
+      } catch {}
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanupSockets();
+      reject(err);
+    };
+
+    const timer = setTimeout(() => {
+      fail(createAbortError());
+    }, remainingMs);
+
+    const handleIncoming = (res: http.IncomingMessage) => {
+      if (settled) {
+        res.destroy();
+        return;
+      }
+      const status = res.statusCode || 0;
+      const loc =
+        typeof res.headers.location === 'string'
+          ? res.headers.location
+          : undefined;
+      if (
+        (status === 301 || status === 302 || status === 307 || status === 308) &&
+        loc
+      ) {
+        res.resume();
+        settled = true;
+        clearTimeout(timer);
+        resolve({ statusCode: status, location: loc });
+        return;
+      }
+      if (status < 200 || status >= 300) {
+        res.resume();
+        fail(new Error(`HTTP ${status}`));
+        return;
+      }
+      settled = true;
+      const jsonPromise = readJsonIncomingMessage(res, MAX_UPDATE_RESPONSE_BYTES)
+        .finally(() => {
+          clearTimeout(timer);
+        });
+      resolve({ statusCode: status, jsonPromise });
+    };
+
+    if (targetUrl.protocol === 'https:') {
+      const targetPort = Number(targetUrl.port) || 443;
+      const authority = `${targetUrl.hostname}:${targetPort}`;
+      const connectHeaders: Record<string, string> = { Host: authority };
+      if (proxyAuth) connectHeaders['Proxy-Authorization'] = proxyAuth;
+
+      proxyReq = proxyTransport.request({
+        hostname: proxyUrl.hostname.replace(/^\[|\]$/g, ''),
+        port: proxyPort,
+        method: 'CONNECT',
+        path: authority,
+        headers: connectHeaders,
+      });
+      proxyReq.on('error', (err) => fail(err));
+      proxyReq.on('connect', (proxyRes, socket) => {
+        rawSocket = socket;
+        socket.on('error', (err) => fail(err));
+        if (proxyRes.statusCode !== 200) {
+          proxyRes.resume();
+          fail(new Error(`Proxy CONNECT failed: HTTP ${proxyRes.statusCode || 0}`));
+          return;
+        }
+        tlsSocket = tls.connect({
+          socket,
+          servername: targetUrl.hostname.replace(/^\[|\]$/g, ''),
+        });
+        tlsSocket.on('error', (err) => fail(err));
+
+        targetReq = https.request(
+          {
+            hostname: targetUrl.hostname.replace(/^\[|\]$/g, ''),
+            port: targetPort,
+            path: `${targetUrl.pathname}${targetUrl.search}`,
+            method: 'GET',
+            headers,
+            createConnection: () => tlsSocket!,
+          },
+          handleIncoming,
+        );
+        targetReq.on('error', (err) => fail(err));
+        targetReq.end();
+      });
+      proxyReq.end();
+    } else {
+      const proxyReqHeaders: Record<string, string> = {
+        ...headers,
+        Host: targetUrl.host,
+      };
+      if (proxyAuth) proxyReqHeaders['Proxy-Authorization'] = proxyAuth;
+
+      targetReq = proxyTransport.request(
+        {
+          hostname: proxyUrl.hostname.replace(/^\[|\]$/g, ''),
+          port: proxyPort,
+          method: 'GET',
+          path: targetUrl.href,
+          headers: proxyReqHeaders,
+        },
+        handleIncoming,
+      );
+      targetReq.on('error', (err) => fail(err));
+      targetReq.end();
+    }
+  });
+
+  if (result.location) {
+    if (redirectDepth >= 2) {
+      throw new Error('更新检查重定向次数过多');
+    }
+    const nextUrl = new URL(result.location, targetUrl);
+    if (nextUrl.protocol !== 'https:') {
+      throw new Error('拒绝非 HTTPS 的更新检查重定向');
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw createAbortError();
+    }
+    return fetchJsonWithOptionalProxy(nextUrl, headers, remaining, redirectDepth + 1);
+  }
+
+  return await result.jsonPromise;
 }
 
 /**
@@ -257,23 +583,17 @@ export class UpdateChecker {
 
     const promise = (async (): Promise<UpdateStatus> => {
       const apiUrl = this.resolveApiUrl();
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
       const checkedAtMs = Date.now();
 
       try {
-        const res = await fetch(apiUrl, {
-          method: 'GET',
-          headers: {
+        const data: any = await fetchJsonWithOptionalProxy(
+          new URL(apiUrl),
+          {
             Accept: 'application/vnd.github+json',
             'User-Agent': `antigravity-office-viewer/${this.currentVersion}`,
           },
-          signal: controller.signal,
-        });
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
-        }
-        const data: any = await res.json();
+          FETCH_TIMEOUT_MS,
+        );
         const ignored = data?.draft === true || data?.prerelease === true;
         const latestVersion = ignored
           ? null
@@ -342,8 +662,6 @@ export class UpdateChecker {
           true,
           errMsg,
         );
-      } finally {
-        clearTimeout(timer);
       }
     })().finally(() => {
       if (this.inFlight === promise) {

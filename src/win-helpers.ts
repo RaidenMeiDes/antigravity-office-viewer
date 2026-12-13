@@ -947,3 +947,23 @@ export class ActiveFileStore {
     return info;
   }
 }
+
+/**
+ * Resolves package version from esbuild-injected constant or nearby package.json without hardcoding.
+ */
+export function resolvePackageVersion(injected?: string): string {
+  if (typeof injected === 'string' && injected.trim()) {
+    return injected.trim();
+  }
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    for (const rel of ['../package.json', '../../package.json']) {
+      const candidate = path.resolve(here, rel);
+      if (!fs.existsSync(candidate)) continue;
+      const pkg = JSON.parse(fs.readFileSync(candidate, 'utf-8'));
+      const ver = typeof pkg?.version === 'string' ? pkg.version.trim() : '';
+      if (ver) return ver;
+    }
+  } catch {}
+  return '0.0.0-dev';
+}

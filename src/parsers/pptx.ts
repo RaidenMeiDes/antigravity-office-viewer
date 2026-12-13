@@ -77,7 +77,8 @@ export interface PptxImageElement {
   y: number;
   w: number;
   h: number;
-  dataUri: string;
+  imageId: string;
+  dataUri?: string;
 }
 
 export interface PptxShapeElement {
@@ -108,6 +109,7 @@ export interface PptxSlide {
   notes: string;
   plainText: string;
   bgColor?: string;
+  bgImageId?: string;
   bgImageDataUri?: string;
 }
 
@@ -117,6 +119,7 @@ export interface PptxViewerPayload {
   aspectRatio: number;
   slideWidthPx: number;
   slideHeightPx: number;
+  media: Record<string, string>;
   slides: PptxSlide[];
 }
 
@@ -129,8 +132,60 @@ interface CoordTransform {
 
 interface ImageBudget {
   usedBytes: number;
-  /** mediaPath -> data URI (or null when skipped), so shared media is encoded & budgeted once */
-  cache: Map<string, string | null>;
+  nextId: number;
+  /** mediaPath -> imageId (or null when skipped), so shared media is encoded & budgeted once */
+  pathToId: Map<string, string | null>;
+  media: Record<string, string>;
+}
+
+interface RunDefaults {
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  baseline?: number;
+  fontSizePt?: number;
+  color?: string;
+}
+
+interface ShapeVisuals {
+  prstGeom?: string;
+  fillColor?: string;
+  hasExplicitNoFill?: boolean;
+  strokeColor?: string;
+  hasExplicitNoStroke?: boolean;
+  strokeWidthPx?: number;
+  strokeDash?: string;
+}
+
+interface BoxRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  flipH?: boolean;
+  flipV?: boolean;
+}
+
+interface PlaceholderDefaults {
+  box?: BoxRect;
+  visuals?: ShapeVisuals;
+  bodyProps?: {
+    insetsPx?: PptxBoxInsetsPx;
+    valign?: 't' | 'ctr' | 'b';
+  };
+  lstStyle?: Map<number, RunDefaults>;
+}
+
+interface ParsedTemplatePart {
+  hasOwnBg: boolean;
+  bgColor?: string;
+  bgImageId?: string;
+  placeholders: Map<string, PlaceholderDefaults>;
+  decorElements: PptxElement[];
+  showMasterSp: boolean;
+  rels: Map<string, { type: string; target: string }>;
+  titleStyle?: Map<number, RunDefaults>;
+  bodyStyle?: Map<number, RunDefaults>;
 }
 
 type OrderedNode = Record<string, any>;
@@ -330,33 +385,30 @@ function extractColorFromSolidFill(
 function extractShapeVisuals(
   spPrNode: OrderedNode | undefined,
   themeColors: ThemeColorMap,
-): {
-  prstGeom?: string;
-  fillColor?: string;
-  strokeColor?: string;
-  strokeWidthPx?: number;
-  strokeDash?: string;
-} {
+): ShapeVisuals {
   if (!spPrNode) return {};
   const children = getChildren(spPrNode);
   const prstGeomNode = findChild(children, 'a:prstGeom');
   const prstGeom = getAttrs(prstGeomNode)['@_prst'];
 
-  const hasNoFill = Boolean(findChild(children, 'a:noFill'));
+  const hasExplicitNoFill = Boolean(findChild(children, 'a:noFill'));
   const solidFill = findChild(children, 'a:solidFill');
-  const fillColor = hasNoFill
+  const fillColor = hasExplicitNoFill
     ? undefined
     : extractColorFromSolidFill(solidFill, themeColors);
 
   const lnNode = findChild(children, 'a:ln');
   let strokeColor: string | undefined;
+  let hasExplicitNoStroke = false;
   let strokeWidthPx: number | undefined;
   let strokeDash: string | undefined;
   if (lnNode) {
     const lnChildren = getChildren(lnNode);
     const lnNoFill = Boolean(findChild(lnChildren, 'a:noFill'));
     const lnFill = findChild(lnChildren, 'a:solidFill');
-    if (!lnNoFill && lnFill) {
+    if (lnNoFill) {
+      hasExplicitNoStroke = true;
+    } else if (lnFill) {
       strokeColor = extractColorFromSolidFill(lnFill, themeColors);
       if (strokeColor) {
         const wRaw = Number(getAttrs(lnNode)['@_w'] || '');
@@ -370,46 +422,164 @@ function extractShapeVisuals(
     }
   }
 
+  return {
+    prstGeom,
+    fillColor,
+    hasExplicitNoFill: hasExplicitNoFill || undefined,
+    strokeColor,
+    hasExplicitNoStroke: hasExplicitNoStroke || undefined,
+    strokeWidthPx,
+    strokeDash,
+  };
+}
+
+function mergeVisuals(
+  own: ShapeVisuals,
+  layout?: ShapeVisuals,
+  master?: ShapeVisuals,
+): {
+  prstGeom?: string;
+  fillColor?: string;
+  strokeColor?: string;
+  strokeWidthPx?: number;
+  strokeDash?: string;
+} {
+  const prstGeom = own.prstGeom ?? layout?.prstGeom ?? master?.prstGeom;
+
+  let fillColor = own.fillColor;
+  if (!fillColor && !own.hasExplicitNoFill) {
+    if (layout?.fillColor) fillColor = layout.fillColor;
+    else if (!layout?.hasExplicitNoFill && master?.fillColor) {
+      fillColor = master.fillColor;
+    }
+  }
+
+  let strokeColor = own.strokeColor;
+  let strokeWidthPx = own.strokeWidthPx;
+  let strokeDash = own.strokeDash;
+  if (!strokeColor && !own.hasExplicitNoStroke) {
+    if (layout?.strokeColor) {
+      strokeColor = layout.strokeColor;
+      strokeWidthPx = layout.strokeWidthPx;
+      strokeDash = layout.strokeDash;
+    } else if (!layout?.hasExplicitNoStroke && master?.strokeColor) {
+      strokeColor = master.strokeColor;
+      strokeWidthPx = master.strokeWidthPx;
+      strokeDash = master.strokeDash;
+    }
+  }
+
   return { prstGeom, fillColor, strokeColor, strokeWidthPx, strokeDash };
 }
 
 function extractRunProps(
   rPrNode: OrderedNode | undefined,
   themeColors: ThemeColorMap,
-): {
-  bold: boolean;
-  italic: boolean;
-  underline: boolean;
-  baseline?: number;
-  fontSizePt?: number;
-  color?: string;
-} {
+  defaults?: RunDefaults,
+): RunDefaults {
   const attrs = getAttrs(rPrNode);
-  const bold = attrs['@_b'] === '1' || attrs['@_b'] === 'true';
-  const italic = attrs['@_i'] === '1' || attrs['@_i'] === 'true';
+  const bAttr = attrs['@_b'];
+  const bold =
+    bAttr === '1' || bAttr === 'true'
+      ? true
+      : bAttr === '0' || bAttr === 'false'
+        ? false
+        : defaults?.bold;
+
+  const iAttr = attrs['@_i'];
+  const italic =
+    iAttr === '1' || iAttr === 'true'
+      ? true
+      : iAttr === '0' || iAttr === 'false'
+        ? false
+        : defaults?.italic;
+
   const uAttr = attrs['@_u'];
-  const underline = Boolean(uAttr && uAttr !== 'none');
+  const underline =
+    uAttr !== undefined ? uAttr !== 'none' : defaults?.underline;
+
   const baseRaw = attrs['@_baseline'];
-  const baseline = baseRaw !== undefined && Number.isFinite(Number(baseRaw)) && Number(baseRaw) !== 0
-    ? Number(baseRaw)
-    : undefined;
+  let baseline = defaults?.baseline;
+  if (baseRaw !== undefined && Number.isFinite(Number(baseRaw))) {
+    const n = Number(baseRaw);
+    baseline = n !== 0 ? n : undefined;
+  }
+
   const szRaw = attrs['@_sz'];
-  const fontSizePt = szRaw ? Number(szRaw) / 100 : undefined;
+  const parsedSz = szRaw ? Number(szRaw) / 100 : undefined;
+  const fontSizePt =
+    parsedSz !== undefined && Number.isFinite(parsedSz)
+      ? parsedSz
+      : defaults?.fontSizePt;
+
   const solidFill = findChild(getChildren(rPrNode), 'a:solidFill');
-  const color = extractColorFromSolidFill(solidFill, themeColors);
+  const color = extractColorFromSolidFill(solidFill, themeColors) ?? defaults?.color;
   return {
     bold,
     italic,
     underline,
     baseline,
-    fontSizePt: Number.isFinite(fontSizePt) ? fontSizePt : undefined,
+    fontSizePt,
     color,
   };
+}
+
+function extractListStyleMap(
+  styleContainer: OrderedNode | undefined,
+  themeColors: ThemeColorMap,
+): Map<number, RunDefaults> | undefined {
+  if (!styleContainer) return undefined;
+  const map = new Map<number, RunDefaults>();
+  for (const child of getChildren(styleContainer)) {
+    const tag = getTagName(child);
+    if (!tag) continue;
+    let lvl = -1;
+    if (tag === 'a:defPPr') {
+      lvl = 0;
+    } else {
+      const m = tag.match(/^a:lvl(\d)pPr$/);
+      if (m) lvl = Number(m[1]);
+    }
+    if (lvl < 0) continue;
+    const defRPr = findChild(getChildren(child), 'a:defRPr');
+    if (defRPr) {
+      map.set(lvl, extractRunProps(defRPr, themeColors));
+    }
+  }
+  return map.size > 0 ? map : undefined;
+}
+
+function mergeRunDefaults(...layers: Array<RunDefaults | undefined>): RunDefaults | undefined {
+  let out: RunDefaults | undefined;
+  for (const layer of layers) {
+    if (!layer) continue;
+    if (!out) {
+      out = { ...layer };
+      continue;
+    }
+    if (layer.bold !== undefined) out.bold = layer.bold;
+    if (layer.italic !== undefined) out.italic = layer.italic;
+    if (layer.underline !== undefined) out.underline = layer.underline;
+    if (layer.baseline !== undefined) out.baseline = layer.baseline;
+    if (layer.fontSizePt !== undefined) out.fontSizePt = layer.fontSizePt;
+    if (layer.color !== undefined) out.color = layer.color;
+  }
+  return out;
+}
+
+function pickStyleForLevel(
+  map: Map<number, RunDefaults> | undefined,
+  level1Based: number,
+): RunDefaults | undefined {
+  if (!map) return undefined;
+  return map.get(level1Based) ?? map.get(1) ?? map.get(0);
 }
 
 function extractOrderedParagraph(
   pNode: OrderedNode,
   themeColors: ThemeColorMap,
+  lstStyle?: Map<number, RunDefaults>,
+  fallbackStyle?: RunDefaults,
 ): PptxParagraph {
   const runs: PptxRun[] = [];
   const children = getChildren(pNode);
@@ -417,6 +587,14 @@ function extractOrderedParagraph(
   const pPrAttrs = getAttrs(pPr);
   const align = pPrAttrs['@_algn'];
   const pPrChildren = getChildren(pPr);
+  const level1Based = (Number(pPrAttrs['@_lvl'] || '0') || 0) + 1;
+  const pDefRPr = findChild(pPrChildren, 'a:defRPr');
+  const pDef = pDefRPr ? extractRunProps(pDefRPr, themeColors) : undefined;
+  const baseDefaults = mergeRunDefaults(
+    fallbackStyle,
+    pickStyleForLevel(lstStyle, level1Based),
+    pDef,
+  );
 
   const marLRaw = pPrAttrs['@_marL'];
   const indentRaw = pPrAttrs['@_indent'];
@@ -470,10 +648,10 @@ function extractOrderedParagraph(
       const text = extractOrderedTextContent(tNode);
       if (!text) continue;
       const rPr = findChild(rChildren, 'a:rPr');
-      const props = extractRunProps(rPr, themeColors);
+      const props = extractRunProps(rPr, themeColors, baseDefaults);
       runs.push({
         text,
-        bold: props.bold || undefined,
+        bold: props.bold,
         italic: props.italic || undefined,
         underline: props.underline || undefined,
         baseline: props.baseline,
@@ -486,10 +664,10 @@ function extractOrderedParagraph(
       const text = extractOrderedTextContent(tNode);
       if (!text) continue;
       const rPr = findChild(fChildren, 'a:rPr');
-      const props = extractRunProps(rPr, themeColors);
+      const props = extractRunProps(rPr, themeColors, baseDefaults);
       runs.push({
         text,
-        bold: props.bold || undefined,
+        bold: props.bold,
         italic: props.italic || undefined,
         underline: props.underline || undefined,
         baseline: props.baseline,
@@ -531,12 +709,18 @@ function collectOrderedText(node: OrderedNode | undefined): string {
   return out;
 }
 
+function hasExplicitXfrm(xfrmNode: OrderedNode | undefined): boolean {
+  if (!xfrmNode) return false;
+  const children = getChildren(xfrmNode);
+  return Boolean(findChild(children, 'a:off') || findChild(children, 'a:ext'));
+}
+
 function extractBoxPct(
   xfrmNode: OrderedNode | undefined,
   slideCx: number,
   slideCy: number,
   transform: CoordTransform,
-): { x: number; y: number; w: number; h: number; flipH?: boolean; flipV?: boolean } {
+): BoxRect {
   const xfrmAttrs = getAttrs(xfrmNode);
   const xfrmChildren = getChildren(xfrmNode);
   const offAttrs = getAttrs(findChild(xfrmChildren, 'a:off'));
@@ -636,9 +820,62 @@ function composeGroupTransform(
   };
 }
 
-async function readEmbeddedImageDataUri(
+function mergeBodyProps(
+  own: { insetsPx?: PptxBoxInsetsPx; valign?: 't' | 'ctr' | 'b' },
+  layout?: { insetsPx?: PptxBoxInsetsPx; valign?: 't' | 'ctr' | 'b' },
+  master?: { insetsPx?: PptxBoxInsetsPx; valign?: 't' | 'ctr' | 'b' },
+): { insetsPx?: PptxBoxInsetsPx; valign?: 't' | 'ctr' | 'b' } {
+  return {
+    insetsPx: own.insetsPx ?? layout?.insetsPx ?? master?.insetsPx,
+    valign: own.valign ?? layout?.valign ?? master?.valign,
+  };
+}
+
+function mergeLstStyleMaps(
+  ...maps: Array<Map<number, RunDefaults> | undefined>
+): Map<number, RunDefaults> | undefined {
+  const out = new Map<number, RunDefaults>();
+  for (const m of maps) {
+    if (!m) continue;
+    for (const [lvl, props] of m.entries()) {
+      out.set(lvl, mergeRunDefaults(out.get(lvl), props) || props);
+    }
+  }
+  return out.size > 0 ? out : undefined;
+}
+
+const PH_TYPE_ALIASES: Record<string, string[]> = {
+  ctrTitle: ['title'],
+  title: ['ctrTitle'],
+  subTitle: ['body', 'obj'],
+  body: ['obj', 'subTitle'],
+  obj: ['body'],
+};
+
+function lookupPlaceholder(
+  map: Map<string, PlaceholderDefaults> | undefined,
+  phType: string,
+  phIdx: string,
+): PlaceholderDefaults | undefined {
+  if (!map) return undefined;
+  if (phIdx) {
+    const byIdx = map.get(`idx:${phIdx}`);
+    if (byIdx) return byIdx;
+  }
+  if (phType) {
+    const byType = map.get(`type:${phType}`);
+    if (byType) return byType;
+    for (const alias of PH_TYPE_ALIASES[phType] || []) {
+      const byAlias = map.get(`type:${alias}`);
+      if (byAlias) return byAlias;
+    }
+  }
+  return undefined;
+}
+
+async function readEmbeddedImageId(
   zip: JSZip,
-  slidePath: string,
+  partPath: string,
   rels: Map<string, { type: string; target: string }>,
   embedId: string | undefined,
   imageBudget: ImageBudget,
@@ -646,61 +883,160 @@ async function readEmbeddedImageDataUri(
   if (!embedId) return undefined;
   const rel = rels.get(embedId);
   if (!rel) return undefined;
-  const mediaPath = resolveZipTarget(slidePath, rel.target);
+  const mediaPath = resolveZipTarget(partPath, rel.target);
   const ext = path.posix.extname(mediaPath).toLowerCase().slice(1);
   const mime = SUPPORTED_IMAGE_MIMES[ext];
   if (!mime) return undefined;
 
   const mediaFile = zip.file(mediaPath);
   if (!mediaFile) return undefined;
-  if (imageBudget.cache.has(mediaPath)) {
-    return imageBudget.cache.get(mediaPath) ?? undefined;
+  if (imageBudget.pathToId.has(mediaPath)) {
+    return imageBudget.pathToId.get(mediaPath) ?? undefined;
   }
   const buf = await mediaFile.async('nodebuffer');
   if (
     buf.byteLength > MAX_IMAGE_BYTES ||
     imageBudget.usedBytes + buf.byteLength > MAX_TOTAL_IMAGE_BYTES
   ) {
-    imageBudget.cache.set(mediaPath, null);
+    imageBudget.pathToId.set(mediaPath, null);
     return undefined;
   }
   imageBudget.usedBytes += buf.byteLength;
-  const dataUri = `data:${mime};base64,${buf.toString('base64')}`;
-  imageBudget.cache.set(mediaPath, dataUri);
-  return dataUri;
+  const id = `m${++imageBudget.nextId}`;
+  imageBudget.media[id] = `data:${mime};base64,${buf.toString('base64')}`;
+  imageBudget.pathToId.set(mediaPath, id);
+  return id;
 }
 
 async function parseSlideBackground(
   cSldNode: OrderedNode | undefined,
   zip: JSZip,
-  slidePath: string,
+  partPath: string,
   rels: Map<string, { type: string; target: string }>,
   themeColors: ThemeColorMap,
   imageBudget: ImageBudget,
-): Promise<{ bgColor?: string; bgImageDataUri?: string }> {
+): Promise<{ hasOwnBg: boolean; bgColor?: string; bgImageId?: string }> {
   const bgNode = findChild(getChildren(cSldNode), 'p:bg');
-  if (!bgNode) return {};
-  const bgPrNode = findChild(getChildren(bgNode), 'p:bgPr');
-  if (!bgPrNode) return {};
-  const bgPrChildren = getChildren(bgPrNode);
+  if (!bgNode) return { hasOwnBg: false };
+  const bgChildren = getChildren(bgNode);
+  const bgPrNode = findChild(bgChildren, 'p:bgPr');
+  if (bgPrNode) {
+    const bgPrChildren = getChildren(bgPrNode);
+    const hasNoFill = Boolean(findChild(bgPrChildren, 'a:noFill'));
+    const solidFill = findChild(bgPrChildren, 'a:solidFill');
+    const bgColor = hasNoFill
+      ? undefined
+      : extractColorFromSolidFill(solidFill, themeColors);
 
-  const solidFill = findChild(bgPrChildren, 'a:solidFill');
-  const bgColor = extractColorFromSolidFill(solidFill, themeColors);
-
-  let bgImageDataUri: string | undefined;
-  const blipFill = findChild(bgPrChildren, 'a:blipFill');
-  if (blipFill) {
-    const blip = findChild(getChildren(blipFill), 'a:blip');
-    const embedId = getAttrs(blip)['@_r:embed'];
-    bgImageDataUri = await readEmbeddedImageDataUri(
-      zip,
-      slidePath,
-      rels,
-      embedId,
-      imageBudget,
-    );
+    let bgImageId: string | undefined;
+    const blipFill = findChild(bgPrChildren, 'a:blipFill');
+    if (blipFill) {
+      const blip = findChild(getChildren(blipFill), 'a:blip');
+      const embedId = getAttrs(blip)['@_r:embed'];
+      bgImageId = await readEmbeddedImageId(
+        zip,
+        partPath,
+        rels,
+        embedId,
+        imageBudget,
+      );
+    }
+    return { hasOwnBg: true, bgColor, bgImageId };
   }
-  return { bgColor, bgImageDataUri };
+
+  const bgRefNode = findChild(bgChildren, 'p:bgRef');
+  if (bgRefNode) {
+    return {
+      hasOwnBg: true,
+      bgColor: extractColorFromSolidFill(bgRefNode, themeColors),
+    };
+  }
+  return { hasOwnBg: true };
+}
+
+interface InheritanceContext {
+  layout?: ParsedTemplatePart;
+  master?: ParsedTemplatePart;
+  collectTemplate?: {
+    placeholders: Map<string, PlaceholderDefaults>;
+    decorElements: PptxElement[];
+  };
+}
+
+async function parseTemplatePart(
+  partPath: string,
+  rootTag: 'p:sldLayout' | 'p:sldMaster',
+  zip: JSZip,
+  themeColors: ThemeColorMap,
+  slideCx: number,
+  slideCy: number,
+  imageBudget: ImageBudget,
+  cache: Map<string, ParsedTemplatePart | null>,
+): Promise<ParsedTemplatePart | undefined> {
+  if (cache.has(partPath)) {
+    return cache.get(partPath) ?? undefined;
+  }
+  const file = zip.file(partPath);
+  if (!file) {
+    cache.set(partPath, null);
+    return undefined;
+  }
+
+  const ordered = orderedXmlParser.parse(await file.async('string')) as OrderedNode[];
+  const rootNode = findChild(ordered, rootTag);
+  const showMasterSp = getAttrs(rootNode)['@_showMasterSp'] !== '0';
+  const rootChildren = getChildren(rootNode);
+  const cSldNode = findChild(rootChildren, 'p:cSld');
+  const spTreeNode = findChild(getChildren(cSldNode), 'p:spTree');
+  const rels = await readRelsMap(zip, partPath);
+  const { hasOwnBg, bgColor, bgImageId } = await parseSlideBackground(
+    cSldNode,
+    zip,
+    partPath,
+    rels,
+    themeColors,
+    imageBudget,
+  );
+
+  let titleStyle: Map<number, RunDefaults> | undefined;
+  let bodyStyle: Map<number, RunDefaults> | undefined;
+  if (rootTag === 'p:sldMaster') {
+    const txStyles = findChild(rootChildren, 'p:txStyles');
+    const txChildren = getChildren(txStyles);
+    titleStyle = extractListStyleMap(findChild(txChildren, 'p:titleStyle'), themeColors);
+    bodyStyle = extractListStyleMap(findChild(txChildren, 'p:bodyStyle'), themeColors);
+  }
+
+  const placeholders = new Map<string, PlaceholderDefaults>();
+  const decorElements: PptxElement[] = [];
+  const identity: CoordTransform = { offsetX: 0, offsetY: 0, scaleX: 1, scaleY: 1 };
+  await parseSlideTreeOrdered(
+    spTreeNode,
+    zip,
+    partPath,
+    rels,
+    themeColors,
+    slideCx,
+    slideCy,
+    identity,
+    imageBudget,
+    decorElements,
+    { collectTemplate: { placeholders, decorElements } },
+  );
+
+  const parsed: ParsedTemplatePart = {
+    hasOwnBg,
+    bgColor,
+    bgImageId,
+    placeholders,
+    decorElements,
+    showMasterSp,
+    rels,
+    titleStyle,
+    bodyStyle,
+  };
+  cache.set(partPath, parsed);
+  return parsed;
 }
 
 async function parseSlideTreeOrdered(
@@ -714,6 +1050,7 @@ async function parseSlideTreeOrdered(
   transform: CoordTransform,
   imageBudget: ImageBudget,
   elements: PptxElement[],
+  ctx: InheritanceContext = {},
 ): Promise<void> {
   if (!containerNode) return;
 
@@ -726,21 +1063,94 @@ async function parseSlideTreeOrdered(
       const nvSpPr = findChild(spChildren, tag === 'p:cxnSp' ? 'p:nvCxnSpPr' : 'p:nvSpPr');
       const nvPr = findChild(getChildren(nvSpPr), 'p:nvPr');
       const ph = findChild(getChildren(nvPr), 'p:ph');
-      const phType = getAttrs(ph)['@_type'] || '';
+      const hasPh = Boolean(ph);
+      const phAttrs = getAttrs(ph);
+      const phType = phAttrs['@_type'] || '';
+      const phIdx = phAttrs['@_idx'] || '';
       const isTitle = phType === 'title' || phType === 'ctrTitle';
 
       const spPr = findChild(spChildren, 'p:spPr');
       const xfrm = findChild(getChildren(spPr), 'a:xfrm');
-      const box = extractBoxPct(xfrm, slideCx, slideCy, transform);
+      const explicitXfrm = hasExplicitXfrm(xfrm);
       const visuals = extractShapeVisuals(spPr, themeColors);
-
       const txBody = findChild(spChildren, 'p:txBody');
+      const bodyProps = extractBodyProps(txBody);
+      const ownLstStyle = extractListStyleMap(
+        findChild(getChildren(txBody), 'a:lstStyle'),
+        themeColors,
+      );
+
+      if (ctx.collectTemplate) {
+        if (hasPh) {
+          const entry: PlaceholderDefaults = {
+            box: explicitXfrm ? extractBoxPct(xfrm, slideCx, slideCy, transform) : undefined,
+            visuals,
+            bodyProps,
+            lstStyle: ownLstStyle,
+          };
+          if (phIdx) {
+            ctx.collectTemplate.placeholders.set(`idx:${phIdx}`, entry);
+          }
+          if (phType && !ctx.collectTemplate.placeholders.has(`type:${phType}`)) {
+            ctx.collectTemplate.placeholders.set(`type:${phType}`, entry);
+          }
+          if (!phType && !phIdx && !ctx.collectTemplate.placeholders.has('type:body')) {
+            ctx.collectTemplate.placeholders.set('type:body', entry);
+          }
+        } else {
+          const hasText = findChildren(getChildren(txBody), 'a:p').some(
+            (p) => collectOrderedText(p).trim().length > 0,
+          );
+          if (!hasText && (visuals.fillColor || visuals.strokeColor)) {
+            const box = extractBoxPct(xfrm, slideCx, slideCy, transform);
+            elements.push({
+              type: 'shape',
+              x: box.x,
+              y: box.y,
+              w: box.w,
+              h: box.h,
+              ...visuals,
+              flipH: box.flipH,
+              flipV: box.flipV,
+            });
+          }
+        }
+        continue;
+      }
+
+      const layoutPh = hasPh
+        ? lookupPlaceholder(ctx.layout?.placeholders, phType, phIdx)
+        : undefined;
+      const masterPh = hasPh
+        ? lookupPlaceholder(ctx.master?.placeholders, phType, phIdx)
+        : undefined;
+
+      const box = explicitXfrm
+        ? extractBoxPct(xfrm, slideCx, slideCy, transform)
+        : layoutPh?.box ?? masterPh?.box ?? extractBoxPct(xfrm, slideCx, slideCy, transform);
+      const mergedVisuals = mergeVisuals(visuals, layoutPh?.visuals, masterPh?.visuals);
+      const mergedBodyProps = mergeBodyProps(
+        bodyProps,
+        layoutPh?.bodyProps,
+        masterPh?.bodyProps,
+      );
+      const masterTypeStyle = hasPh
+        ? isTitle
+          ? ctx.master?.titleStyle
+          : ctx.master?.bodyStyle
+        : undefined;
+      const effectiveLstStyle = mergeLstStyleMaps(
+        masterTypeStyle,
+        masterPh?.lstStyle,
+        layoutPh?.lstStyle,
+        ownLstStyle,
+      );
+
       const paragraphs = findChildren(getChildren(txBody), 'a:p')
-        .map((p) => extractOrderedParagraph(p, themeColors))
+        .map((p) => extractOrderedParagraph(p, themeColors, effectiveLstStyle))
         .filter((p) => p.runs.length > 0);
 
       if (paragraphs.length > 0) {
-        const bodyProps = extractBodyProps(txBody);
         elements.push({
           type: 'text',
           x: box.x,
@@ -749,25 +1159,38 @@ async function parseSlideTreeOrdered(
           h: box.h,
           isTitle,
           paragraphs,
-          ...visuals,
-          ...bodyProps,
+          ...mergedVisuals,
+          ...mergedBodyProps,
         });
-      } else if (visuals.fillColor || visuals.strokeColor) {
+      } else if (mergedVisuals.fillColor || mergedVisuals.strokeColor) {
         elements.push({
           type: 'shape',
           x: box.x,
           y: box.y,
           w: box.w,
           h: box.h,
-          ...visuals,
+          ...mergedVisuals,
           flipH: box.flipH,
           flipV: box.flipV,
         });
       }
     } else if (tag === 'p:graphicFrame') {
+      if (ctx.collectTemplate) continue;
       const gfChildren = getChildren(child);
+      const nvGfPr = findChild(gfChildren, 'p:nvGraphicFramePr');
+      const nvPr = findChild(getChildren(nvGfPr), 'p:nvPr');
+      const ph = findChild(getChildren(nvPr), 'p:ph');
+      const phAttrs = getAttrs(ph);
+      const layoutPh = ph
+        ? lookupPlaceholder(ctx.layout?.placeholders, phAttrs['@_type'] || '', phAttrs['@_idx'] || '')
+        : undefined;
+      const masterPh = ph
+        ? lookupPlaceholder(ctx.master?.placeholders, phAttrs['@_type'] || '', phAttrs['@_idx'] || '')
+        : undefined;
       const xfrm = findChild(gfChildren, 'p:xfrm');
-      const box = extractBoxPct(xfrm, slideCx, slideCy, transform);
+      const box = hasExplicitXfrm(xfrm)
+        ? extractBoxPct(xfrm, slideCx, slideCy, transform)
+        : layoutPh?.box ?? masterPh?.box ?? extractBoxPct(xfrm, slideCx, slideCy, transform);
       const graphic = findChild(gfChildren, 'a:graphic');
       const graphicData = findChild(getChildren(graphic), 'a:graphicData');
       const tbl = findChild(getChildren(graphicData), 'a:tbl');
@@ -846,28 +1269,42 @@ async function parseSlideTreeOrdered(
       }
     } else if (tag === 'p:pic') {
       const picChildren = getChildren(child);
+      const nvPicPr = findChild(picChildren, 'p:nvPicPr');
+      const nvPr = findChild(getChildren(nvPicPr), 'p:nvPr');
+      const ph = findChild(getChildren(nvPr), 'p:ph');
+      if (ctx.collectTemplate && ph) continue;
+
       const blipFill = findChild(picChildren, 'p:blipFill');
       const blip = findChild(getChildren(blipFill), 'a:blip');
       const embedId = getAttrs(blip)['@_r:embed'];
-      const dataUri = await readEmbeddedImageDataUri(
+      const imageId = await readEmbeddedImageId(
         zip,
         slidePath,
         rels,
         embedId,
         imageBudget,
       );
-      if (!dataUri) continue;
+      if (!imageId) continue;
 
       const spPr = findChild(picChildren, 'p:spPr');
       const xfrm = findChild(getChildren(spPr), 'a:xfrm');
-      const box = extractBoxPct(xfrm, slideCx, slideCy, transform);
+      const phAttrs = getAttrs(ph);
+      const layoutPh = ph
+        ? lookupPlaceholder(ctx.layout?.placeholders, phAttrs['@_type'] || '', phAttrs['@_idx'] || '')
+        : undefined;
+      const masterPh = ph
+        ? lookupPlaceholder(ctx.master?.placeholders, phAttrs['@_type'] || '', phAttrs['@_idx'] || '')
+        : undefined;
+      const box = hasExplicitXfrm(xfrm)
+        ? extractBoxPct(xfrm, slideCx, slideCy, transform)
+        : layoutPh?.box ?? masterPh?.box ?? extractBoxPct(xfrm, slideCx, slideCy, transform);
       elements.push({
         type: 'image',
         x: box.x,
         y: box.y,
         w: box.w,
         h: box.h,
-        dataUri,
+        imageId,
       });
     } else if (tag === 'p:grpSp') {
       const nextTransform = composeGroupTransform(child, transform);
@@ -882,6 +1319,7 @@ async function parseSlideTreeOrdered(
         nextTransform,
         imageBudget,
         elements,
+        ctx,
       );
     }
   }
@@ -960,7 +1398,13 @@ export async function loadPptxForViewer(
     scaleX: 1,
     scaleY: 1,
   };
-  const imageBudget: ImageBudget = { usedBytes: 0, cache: new Map() };
+  const imageBudget: ImageBudget = {
+    usedBytes: 0,
+    nextId: 0,
+    pathToId: new Map(),
+    media: {},
+  };
+  const templateCache = new Map<string, ParsedTemplatePart | null>();
 
   const slides: PptxSlide[] = [];
   for (let i = 0; i < slidePaths.length; i++) {
@@ -972,10 +1416,49 @@ export async function loadPptxForViewer(
       await slideFile.async('string'),
     ) as OrderedNode[];
     const sldNode = findChild(slideOrdered, 'p:sld');
+    const slideShowMasterSp = getAttrs(sldNode)['@_showMasterSp'] !== '0';
     const cSldNode = findChild(getChildren(sldNode), 'p:cSld');
     const spTreeNode = findChild(getChildren(cSldNode), 'p:spTree');
     const slideRels = await readRelsMap(zip, slidePath);
-    const { bgColor, bgImageDataUri } = await parseSlideBackground(
+
+    let layoutPart: ParsedTemplatePart | undefined;
+    let masterPart: ParsedTemplatePart | undefined;
+    for (const rel of slideRels.values()) {
+      if (rel.type.includes('slideLayout')) {
+        const layoutPath = resolveZipTarget(slidePath, rel.target);
+        layoutPart = await parseTemplatePart(
+          layoutPath,
+          'p:sldLayout',
+          zip,
+          themeColors,
+          slideCx,
+          slideCy,
+          imageBudget,
+          templateCache,
+        );
+        if (layoutPart) {
+          for (const lrel of layoutPart.rels.values()) {
+            if (lrel.type.includes('slideMaster')) {
+              const masterPath = resolveZipTarget(layoutPath, lrel.target);
+              masterPart = await parseTemplatePart(
+                masterPath,
+                'p:sldMaster',
+                zip,
+                themeColors,
+                slideCx,
+                slideCy,
+                imageBudget,
+                templateCache,
+              );
+              break;
+            }
+          }
+        }
+        break;
+      }
+    }
+
+    const slideBg = await parseSlideBackground(
       cSldNode,
       zip,
       slidePath,
@@ -983,8 +1466,29 @@ export async function loadPptxForViewer(
       themeColors,
       imageBudget,
     );
+    let bgColor: string | undefined;
+    let bgImageId: string | undefined;
+    if (slideBg.hasOwnBg) {
+      bgColor = slideBg.bgColor;
+      bgImageId = slideBg.bgImageId;
+    } else if (layoutPart?.hasOwnBg) {
+      bgColor = layoutPart.bgColor;
+      bgImageId = layoutPart.bgImageId;
+    } else if (masterPart) {
+      bgColor = masterPart.bgColor;
+      bgImageId = masterPart.bgImageId;
+    }
 
     const elements: PptxElement[] = [];
+    if (slideShowMasterSp) {
+      if (layoutPart?.showMasterSp !== false && masterPart?.decorElements.length) {
+        elements.push(...masterPart.decorElements);
+      }
+      if (layoutPart?.decorElements.length) {
+        elements.push(...layoutPart.decorElements);
+      }
+    }
+
     await parseSlideTreeOrdered(
       spTreeNode,
       zip,
@@ -996,6 +1500,7 @@ export async function loadPptxForViewer(
       identityTransform,
       imageBudget,
       elements,
+      { layout: layoutPart, master: masterPart },
     );
 
     // Extract speaker notes if linked
@@ -1064,7 +1569,7 @@ export async function loadPptxForViewer(
       notes,
       plainText,
       bgColor,
-      bgImageDataUri,
+      bgImageId,
     });
   }
 
@@ -1074,6 +1579,7 @@ export async function loadPptxForViewer(
     aspectRatio,
     slideWidthPx,
     slideHeightPx,
+    media: imageBudget.media,
     slides,
   };
 }

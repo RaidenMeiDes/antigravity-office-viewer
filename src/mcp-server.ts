@@ -8,6 +8,7 @@ import {
   SUPPORTED_EXTENSIONS,
   buildSidecarLink,
   resolveLocalPath,
+  resolvePackageVersion,
   resolveSharedDataDir,
 } from './win-helpers.js';
 import {
@@ -24,8 +25,9 @@ import { readPptxText } from './parsers/pptx.js';
 
 declare const PACKAGE_VERSION: string;
 
-const SERVER_VERSION =
-  typeof PACKAGE_VERSION !== 'undefined' ? PACKAGE_VERSION : '2.2.2';
+const SERVER_VERSION = resolvePackageVersion(
+  typeof PACKAGE_VERSION !== 'undefined' ? PACKAGE_VERSION : undefined,
+);
 
 async function main(): Promise<void> {
   const dataDir = resolveSharedDataDir();
