@@ -80,7 +80,7 @@
 
 > 环境要求：Node.js `>= 22`（或已安装并启动过一次 Antigravity，安装器会自动探测客户端自带运行环境）。Windows 下如需使用 Word / PowerPoint 原版保真 PDF 模式与 `.doc` 转换，需本机安装 Microsoft Office；未安装时会自动回退至纯 JS 渲染。
 
-> **直接下载最新安装包（v2.3.0）**：前往 [GitHub Releases 最新版本](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest) 下载 `antigravity-office-viewer.zip`（直链：[antigravity-office-viewer.zip](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest/download/antigravity-office-viewer.zip)）。覆盖升级时无需退出 Antigravity，直接重新运行对应平台的安装脚本即可安全就地替换并保留历史记录。
+> **直接下载最新安装包（v2.4.0）**：前往 [GitHub Releases 最新版本](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest) 下载 `antigravity-office-viewer.zip`（直链：[antigravity-office-viewer.zip](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest/download/antigravity-office-viewer.zip)）。覆盖升级时无需退出 Antigravity，直接重新运行对应平台的安装脚本即可安全就地替换并保留历史记录。
 
 ### 方式一：发给 Agent 自动安装（推荐）
 
@@ -199,6 +199,11 @@ office-viewer/
 ---
 
 ## 更新日志
+
+### v2.4.0
+- **智能情景右键菜单与零冲突兼容设计**：右侧预览区（仅限定 `#stage` 冒泡阶段）按选中文本、Excel 单元格/行/列、PPT 幻灯片与 Word/PDF 空白区智能呈现右键菜单，支持带出处复制、文档内搜索、按单元格值筛选、复制行列/Markdown 与 5 项 AI 快捷指令（解释、翻译、润色、总结、纠错）；自动避让 `e.defaultPrevented`、可编辑输入框，支持 `Shift/Ctrl/Alt + 右键` 直通原生或第三方右键插件，并完整支持方向键 / `Home` / `End` / `Tab` / `Shift+F10` 键盘操作。
+- **划词悬浮工具条、官方批注直挂对话框与标签页标题同步**：划词自动浮现轻量工具条（批注、引用、复制、搜索，支持 `Esc` 与选区变化自动收起）；通过 Antigravity 官方 `window.sidecar.ui.addArtifactComment` 与 `setTabTitle` 将内联批注弹窗（`Ctrl+Enter` 提交）和 AI 快捷指令直挂主对话输入框并同步标签页文件名，无绑定会话或独立视图下自动附带剪贴板引用兜底；支持 Windows UNC 共享路径转 `file://` URI。
+- **可折叠目录大纲、沉浸阅读与跨重启持久化阅读进度**：新增统一目录大纲抽屉（`☰`，自动识别 Word 标题、PDF 书签/页码、PPT 幻灯片与 Excel 工作表并自动滚动定位当前项）、沉浸阅读模式（`Alt+Z` 切换、`Esc` 退出）及 60 份文档 LRU 阅读进度记忆；服务端新增受 Token 保护的磁盘级 `GET/POST /api/ui-state`（支持单键与原子批量 `patch` 写入），使 4 项独立功能开关、视图偏好与阅读进度在动态端口重启后依然持久保留。
 
 ### v2.3.0
 - **非阻塞 GitHub 新版本提醒与一键复制升级指令**：Sidecar 服务端新增带 24 小时磁盘缓存、2 小时失败退避、3.5 秒超时与专用 `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` 代理隧道的版本检测接口（`GET /api/update-check`）及官方仓库外链白名单接口（`POST /api/open-release`）；右侧面板新增可忽略的顶部温和更新提示条（支持一键复制 Agent 升级指令与浏览器打开 Release）及右上角 `⋯` 菜单手动「检查插件更新」入口，可通过 `OFFICE_VIEWER_DISABLE_UPDATE_CHECK=1` 关闭。

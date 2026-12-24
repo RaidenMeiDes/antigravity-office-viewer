@@ -80,7 +80,7 @@
 
 > Requirements: Node.js `>= 22` (or Antigravity installed and launched at least once; the installer auto-detects existing Node.js or Antigravity's bundled runtime). On Windows, Microsoft Office is optional and enables native-fidelity Word/PPT PDF conversion and `.doc` support.
 
-> **Direct Download (Latest Release — v2.3.0)**: Download `antigravity-office-viewer.zip` from [GitHub Releases](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest) (direct link: [antigravity-office-viewer.zip](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest/download/antigravity-office-viewer.zip)). Re-running `install.ps1` / `install.sh` upgrades cleanly in place even while Sidecar is running and preserves existing user data.
+> **Direct Download (Latest Release — v2.4.0)**: Download `antigravity-office-viewer.zip` from [GitHub Releases](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest) (direct link: [antigravity-office-viewer.zip](https://github.com/RaidenMeiDes/antigravity-office-viewer/releases/latest/download/antigravity-office-viewer.zip)). Re-running `install.ps1` / `install.sh` upgrades cleanly in place even while Sidecar is running and preserves existing user data.
 
 ### Option 1: Ask an Agent to Install (Recommended)
 
@@ -199,6 +199,11 @@ office-viewer/
 ---
 
 ## Changelog
+
+### v2.4.0
+- **Context-aware right-click menu with anti-conflict safeguards**: Strictly scoped to `#stage` in bubble phase, adapting menus to text selections (with 8px line-gap hit-testing), Excel cells/rows/columns (cell/row/col/Markdown copy, filter-by-value), PPT slides, and Word/PDF pages, plus 5 AI quick presets (Explain, Translate, Polish, Summarize, Proofread); respects `e.defaultPrevented`, editable inputs, and `Shift/Ctrl/Alt + Right-Click` pass-through for native or third-party context-menu plugins, with full keyboard navigation (`Arrow` / `Home` / `End` / `Tab` / `Shift+F10`).
+- **Floating selection toolbar, official composer comments & tab-title sync**: Lightweight floating toolbar on text selection (Comment, Quote, Copy, Search; auto-hides on `Esc` or `selectionchange`); integrates official `window.sidecar.ui.addArtifactComment` (with inline `Ctrl+Enter` comment modal and clipboard safety-net fallback when unbound) and `setTabTitle`, plus Windows UNC `file://` URI support.
+- **Collapsible Outline Drawer, Focus Mode & durable cross-restart UI state**: Added unified Outline/TOC drawer (`☰`, supporting Word headings, PDF bookmarks/pages, PPT slides, and Excel sheets with active-item auto-scroll), immersive Focus Mode (`Alt+Z` toggle, `Esc` exit), 60-document LRU reading progress memory, and 4 independent feature toggles in `⋯`; added token-protected disk persistence (`GET/POST /api/ui-state` with atomic batched `patch` writes) so settings, preferences, and reading progress survive dynamic Sidecar port changes across restarts.
 
 ### v2.3.0
 - **Non-blocking GitHub release check & one-click upgrade prompt**: Added `GET /api/update-check` (with 24h disk cache, 2h failure backoff, 3.5s timeout, and selective `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` CONNECT tunneling) plus allowlisted `POST /api/open-release`; added a dismissible top update banner (with one-click copy upgrade prompt & Release link) and manual "Check for Updates" menu entry in the Sidecar pane (disableable via `OFFICE_VIEWER_DISABLE_UPDATE_CHECK=1`).
