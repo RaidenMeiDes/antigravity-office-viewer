@@ -314,14 +314,23 @@ function buildMenuItemsDom(
         container.querySelectorAll('.ctx-submenu').forEach((other) => {
           if (other !== sub) other.classList.add('hidden');
         });
-        sub.classList.remove('hidden', 'open-left');
+        sub.classList.remove('hidden');
+        sub.style.left = '0px';
+        sub.style.top = '0px';
         const btnRect = btn.getBoundingClientRect();
         const subRect = sub.getBoundingClientRect();
-        if (btnRect.right + subRect.width + 8 > window.innerWidth) {
-          sub.classList.add('open-left');
+        let left = btnRect.right + 4;
+        if (left + subRect.width + 8 > window.innerWidth) {
+          const leftCandidate = btnRect.left - subRect.width - 4;
+          left =
+            leftCandidate >= 8
+              ? leftCandidate
+              : Math.max(8, window.innerWidth - subRect.width - 8);
         }
-        const overflowY = btnRect.top + subRect.height + 8 - window.innerHeight;
-        sub.style.top = overflowY > 0 ? `${Math.max(-btnRect.top + 8, -overflowY - 4)}px` : '-4px';
+        const maxTop = Math.max(8, window.innerHeight - subRect.height - 8);
+        const top = Math.max(8, Math.min(btnRect.top - 4, maxTop));
+        sub.style.left = `${Math.round(left)}px`;
+        sub.style.top = `${Math.round(top)}px`;
       };
       const scheduleHide = () => {
         if (hideTimer !== null) window.clearTimeout(hideTimer);
@@ -388,6 +397,10 @@ export function renderContextMenu(
   footer.textContent = 'Shift + 右键：呼出原生 / 第三方右键菜单';
   menuEl.appendChild(footer);
 
+  menuEl.onscroll = () => {
+    menuEl.querySelectorAll('.ctx-submenu').forEach((s) => s.classList.add('hidden'));
+  };
+
   menuEl.classList.remove('hidden');
   menuEl.style.left = '0px';
   menuEl.style.top = '0px';
@@ -423,6 +436,9 @@ export function extractWordOutlineItems(
 
   const pushEl = (el: HTMLElement, title: string, level: number) => {
     if (seen.has(el) || items.length >= 200) return;
+    for (const prev of seen) {
+      if (prev.contains(el)) return;
+    }
     seen.add(el);
     items.push({
       title,
@@ -443,10 +459,11 @@ export function extractWordOutlineItems(
   }
 
   container
-    .querySelectorAll('h1, h2, h3, h4, [class*="heading" i], [class*="title" i]')
+    .querySelectorAll('h1, h2, h3, h4, p[class*="heading" i], p[class*="title" i]')
     .forEach((node) => {
       const el = node as HTMLElement;
       if (el.closest('table')) return;
+      if (/\btoc\b|docx_toc/i.test(String(el.className || ''))) return;
       const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
       if (!text || text.length > 120) return;
       let level = 1;

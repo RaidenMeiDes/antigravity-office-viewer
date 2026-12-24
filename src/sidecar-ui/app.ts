@@ -286,6 +286,16 @@ let pdfPageObserver: IntersectionObserver | null = null;
 let pdfResizeTimer: number | null = null;
 let pptResizeTimer: number | null = null;
 let toastTimer: number | null = null;
+let featureSettings: FeatureSettings = loadFeatureSettings();
+let focusMode = false;
+let pendingCommentCtx: {
+  selection: string;
+  locationLabel?: string;
+  sheet?: string;
+  slide?: number;
+} | null = null;
+let selToolbarTimer: number | null = null;
+let progressSaveTimer: number | null = null;
 let searchDebounceTimer: number | null = null;
 let drawerSearchTimer: number | null = null;
 const activePdfRenderTasks = new Map<number, any>();
@@ -814,6 +824,7 @@ function toggleDrawer(open?: boolean): void {
 
 function returnHome(): void {
   saveCurrentReadingProgress();
+  cancelPendingProgressSave();
   loadSeq++;
   destroyPdfViewer();
   hideActiveBanner();
@@ -1720,6 +1731,9 @@ async function layoutAndRenderPdfPages(preserveScrollTop?: number): Promise<void
     if (activePdfDoc !== pdfDoc) return;
     await renderPdfPageShell(pdfDoc, i + 1, shells[i], targetWidth);
   }
+  if (!elOutlineDrawer.classList.contains('hidden')) {
+    void populateOutlineDrawer();
+  }
 }
 
 async function loadPdfDocument(
@@ -1980,6 +1994,9 @@ async function renderWordView(): Promise<void> {
       state.domMatches = highlightTextInElement(elWordReading, state.searchQuery, false);
       focusDomSearchMatch(0);
     }
+    if (!elOutlineDrawer.classList.contains('hidden')) {
+      void populateOutlineDrawer();
+    }
     return;
   }
 
@@ -2021,6 +2038,9 @@ async function renderWordView(): Promise<void> {
           );
           focusDomSearchMatch(0);
         }
+        if (!elOutlineDrawer.classList.contains('hidden')) {
+          void populateOutlineDrawer();
+        }
       } catch {
         if (seq !== loadSeq) return;
         state.wordEngine = 'reading';
@@ -2043,6 +2063,7 @@ function colIndexToLetter(index: number): string {
 
 // Single delegated click listener for copying Excel cell values or entire row
 elExcelTable.addEventListener('click', (e) => {
+  if (window.getSelection()?.toString().trim()) return;
   const rowNumTd = (e.target as HTMLElement | null)?.closest('td.row-num');
   if (rowNumTd && elExcelTable.contains(rowNumTd)) {
     const tr = rowNumTd.parentElement as HTMLTableRowElement | null;
@@ -2050,8 +2071,9 @@ elExcelTable.addEventListener('click', (e) => {
     const rowData = state.excelPayload?.rows?.[rowIdx];
     if (Array.isArray(rowData)) {
       const line = rowData.join('\t');
-      void navigator.clipboard?.writeText(line).catch(() => {});
-      showToast(`已复制第 ${rowNumTd.textContent || ''} 行`);
+      void copyTextToClipboard(line).then((ok) => {
+        showToast(ok ? `已复制第 ${rowNumTd.textContent || ''} 行` : '复制失败');
+      });
     }
     return;
   }
@@ -2060,8 +2082,9 @@ elExcelTable.addEventListener('click', (e) => {
   if (!td || !elExcelTable.contains(td)) return;
   const val = td.textContent || '';
   if (val) {
-    void navigator.clipboard?.writeText(val).catch(() => {});
-    showToast(`已复制: ${val.slice(0, 40)}`);
+    void copyTextToClipboard(val).then((ok) => {
+      showToast(ok ? `已复制: ${val.slice(0, 40)}` : '复制失败');
+    });
   }
 });
 
@@ -2225,6 +2248,17 @@ function renderExcelPayload(payload: any): void {
   elExcelTable.appendChild(tbody);
 
   updateExcelStatsAndMore();
+  if (
+    featureSettings.rememberProgress &&
+    state.currentPath &&
+    !payload.filtered &&
+    payload.activeSheet
+  ) {
+    saveReadingProgress(state.currentPath, { excelSheet: payload.activeSheet });
+  }
+  if (!elOutlineDrawer.classList.contains('hidden')) {
+    void populateOutlineDrawer();
+  }
 
   elExcelTabs.innerHTML = '';
   for (const name of payload.sheetNames || []) {
@@ -2786,6 +2820,7 @@ async function loadLocalFile(
     state.currentPath.toLowerCase() === cleanedPath.toLowerCase();
   if (!sameFile && state.currentPath) {
     saveCurrentReadingProgress();
+    cancelPendingProgressSave();
   }
   const savedProgress =
     !sameFile && !options?.preserveScroll && featureSettings.rememberProgress
@@ -2896,7 +2931,16 @@ async function loadLocalFile(
                 return;
               }
               state.wordEngine = 'pdf';
-              await loadPdfDocument(meta.path, 'word', undefined, pdfBuf);
+              await loadPdfDocument(
+                meta.path,
+                'word',
+                typeof savedProgress?.pdfScrollTop === 'number' &&
+                  savedProgress.pdfScrollTop > 0 &&
+                  elWordView.scrollTop === 0
+                  ? savedProgress.pdfScrollTop
+                  : undefined,
+                pdfBuf,
+              );
             })
             .catch(() => {
               if (seq === loadSeq && state.currentPath === meta.path) {
@@ -2907,7 +2951,9 @@ async function loadLocalFile(
           await loadPdfDocument(
             meta.path,
             'word',
-            options?.preserveScroll ? pdfScrollTop : undefined,
+            typeof pdfScrollTop === 'number' && pdfScrollTop > 0
+              ? pdfScrollTop
+              : undefined,
           );
         }
       } else {
@@ -2961,7 +3007,15 @@ async function loadLocalFile(
               return;
             }
             state.pptEngine = 'pdf';
-            await loadPdfDocument(meta.path, 'ppt', undefined, pdfBuf);
+            await loadPdfDocument(
+              meta.path,
+              'ppt',
+              typeof savedProgress?.pdfScrollTop === 'number' &&
+                savedProgress.pdfScrollTop > 0
+                ? savedProgress.pdfScrollTop
+                : undefined,
+              pdfBuf,
+            );
           })
           .catch(() => {
             if (seq === loadSeq && state.currentPath === meta.path) {
@@ -3093,9 +3147,13 @@ async function refreshCurrentDocument(silent = false): Promise<void> {
 }
 
 async function handleUploadedFile(file: File): Promise<void> {
+  saveCurrentReadingProgress();
+  cancelPendingProgressSave();
   const seq = ++loadSeq;
   destroyPdfViewer();
   hideActiveBanner();
+  hideContextMenu();
+  hideSelectionToolbar();
   elLoadingText.textContent = `正在读取 ${file.name}…`;
   showView('loading');
   elWordDocxContainer.innerHTML = '';
@@ -3697,17 +3755,6 @@ document.addEventListener('keydown', (e) => {
 
 // ==================== Enhancements: Feature Toggles, Focus Mode, Comments, Selection Toolbar, Smart Context Menu, Outline Drawer & Progress Memory ====================
 
-let featureSettings: FeatureSettings = loadFeatureSettings();
-let focusMode = false;
-let pendingCommentCtx: {
-  selection: string;
-  locationLabel?: string;
-  sheet?: string;
-  slide?: number;
-} | null = null;
-let selToolbarTimer: number | null = null;
-let progressSaveTimer: number | null = null;
-
 function setTogglePill(btn: HTMLElement, enabled: boolean): void {
   const pill = btn.querySelector('.toggle-pill');
   if (!pill) return;
@@ -3965,12 +4012,14 @@ function updateSelectionToolbar(): void {
   const tbRect = elSelToolbar.getBoundingClientRect();
   const idealLeft = ctx.rect.left + ctx.rect.width / 2 - tbRect.width / 2;
   const left = Math.max(8, Math.min(idealLeft, window.innerWidth - tbRect.width - 8));
+  const minTop = focusMode ? 8 : 44;
+  const maxTop = Math.max(minTop, window.innerHeight - tbRect.height - 8);
   const top =
-    ctx.rect.top >= tbRect.height + 12
+    ctx.rect.top >= minTop + tbRect.height + 8
       ? ctx.rect.top - tbRect.height - 8
-      : Math.min(window.innerHeight - tbRect.height - 8, ctx.rect.bottom + 8);
+      : Math.min(maxTop, Math.max(minTop, ctx.rect.bottom + 8));
   elSelToolbar.style.left = `${Math.round(left)}px`;
-  elSelToolbar.style.top = `${Math.round(Math.max(8, top))}px`;
+  elSelToolbar.style.top = `${Math.round(Math.max(minTop, Math.min(top, maxTop)))}px`;
 }
 
 function scheduleSelectionToolbarUpdate(): void {
@@ -3982,6 +4031,7 @@ function scheduleSelectionToolbarUpdate(): void {
 }
 
 document.addEventListener('mouseup', (e) => {
+  if (e.button !== 0) return;
   const target = e.target as HTMLElement | null;
   if (elSelToolbar.contains(target)) return;
   scheduleSelectionToolbarUpdate();
@@ -4041,7 +4091,7 @@ $('btn-sel-search').addEventListener('click', () => {
   const ctx = getActiveSelectionContext();
   if (!ctx) return;
   hideSelectionToolbar();
-  const q = ctx.text.slice(0, 80);
+  const q = ctx.text.replace(/\s+/g, ' ').trim().slice(0, 80);
   openSearchBar();
   elSearchInput.value = q;
   executeSearchQuery(q);
@@ -4211,7 +4261,7 @@ elStage.addEventListener('contextmenu', (e) => {
         icon: '🔍',
         label: '在文档内搜索',
         onClick: () => {
-          const q = selCtx.text.slice(0, 80);
+          const q = selCtx.text.replace(/\s+/g, ' ').trim().slice(0, 80);
           openSearchBar();
           elSearchInput.value = q;
           executeSearchQuery(q);
@@ -4735,8 +4785,17 @@ function saveCurrentReadingProgress(): void {
   }
 }
 
+function cancelPendingProgressSave(): void {
+  if (progressSaveTimer !== null) {
+    window.clearTimeout(progressSaveTimer);
+    progressSaveTimer = null;
+  }
+}
+
 function scheduleProgressSave(): void {
-  if (!featureSettings.rememberProgress || !state.currentPath) return;
+  if (!featureSettings.rememberProgress || !state.currentPath || state.isLoading) {
+    return;
+  }
   if (progressSaveTimer !== null) return;
   progressSaveTimer = window.setTimeout(() => {
     progressSaveTimer = null;

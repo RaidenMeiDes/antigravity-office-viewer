@@ -356,6 +356,8 @@ html, body {
   top: 42px;
   right: 8px;
   min-width: 210px;
+  max-height: calc(100vh - 52px);
+  overflow-y: auto;
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -1321,6 +1323,8 @@ mark.doc-hit.doc-hit-active {
   position: fixed;
   min-width: 204px;
   max-width: min(280px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -1385,11 +1389,13 @@ mark.doc-hit.doc-hit-active {
 }
 
 .ctx-submenu {
-  position: absolute;
-  left: calc(100% + 4px);
-  top: -4px;
+  position: fixed;
+  left: 0;
+  top: 0;
   min-width: 196px;
-  max-width: min(260px, calc(100vw - 24px));
+  max-width: min(260px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -1399,11 +1405,6 @@ mark.doc-hit.doc-hit-active {
   flex-direction: column;
   gap: 2px;
   z-index: 72;
-}
-
-.ctx-submenu.open-left {
-  left: auto;
-  right: calc(100% + 4px);
 }
 
 .ctx-footer-hint {
