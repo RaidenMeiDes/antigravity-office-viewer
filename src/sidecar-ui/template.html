@@ -47,6 +47,7 @@
             </div>
           </div>
 
+          <button id="btn-outline-toggle" class="icon-btn hidden" type="button" title="文档目录 / 大纲">☰</button>
           <button id="btn-search-toggle" class="icon-btn hidden" type="button" title="搜索 / 筛选 (Ctrl+F)">🔍</button>
           <button id="btn-refresh" class="icon-btn hidden" type="button" title="刷新当前文档">↻</button>
           <button id="btn-open-ext" class="icon-btn hidden" type="button" title="用系统默认软件打开">↗</button>
@@ -97,6 +98,13 @@
         <button id="menu-reveal" class="menu-item hidden" type="button">📁 在资源管理器中定位</button>
         <button id="menu-watch" class="menu-item hidden" type="button">● 实时监听：开</button>
         <button id="menu-home" class="menu-item" type="button">⌂ 返回首页 / 拖入文件</button>
+        <button id="menu-focus-mode" class="menu-item hidden" type="button">🖥 沉浸阅读模式 (Alt+Z)</button>
+        <div class="menu-divider"></div>
+        <div class="menu-section-label">功能开关</div>
+        <button id="toggle-ctx-menu" class="menu-item menu-toggle-item" type="button" title="关闭后右键完全交还给浏览器原生 / 第三方右键插件"><span>🖱 自定义右键菜单</span><span class="toggle-pill on">开</span></button>
+        <button id="toggle-sel-toolbar" class="menu-item menu-toggle-item" type="button"><span>✨ 划词悬浮工具条</span><span class="toggle-pill on">开</span></button>
+        <button id="toggle-sync-title" class="menu-item menu-toggle-item" type="button"><span>🏷 标签页同步文件名</span><span class="toggle-pill on">开</span></button>
+        <button id="toggle-remember-progress" class="menu-item menu-toggle-item" type="button"><span>🔖 记住上次阅读进度</span><span class="toggle-pill on">开</span></button>
         <div class="menu-divider"></div>
         <button id="menu-check-update" class="menu-item" type="button">🔄 检查插件更新</button>
       </div>
@@ -201,6 +209,52 @@
         </div>
         <div id="drawer-body" class="drawer-body"></div>
       </aside>
+
+      <!-- Collapsible Outline / TOC Drawer -->
+      <div id="outline-backdrop" class="drawer-backdrop hidden"></div>
+      <aside id="outline-drawer" class="outline-drawer hidden" aria-label="文档目录">
+        <div class="drawer-header">
+          <span id="outline-title" class="drawer-title">文档目录</span>
+          <div class="drawer-actions">
+            <button id="btn-outline-refresh" class="icon-btn" type="button" title="刷新目录">↻</button>
+            <button id="btn-outline-close" class="icon-btn" type="button" title="关闭">✕</button>
+          </div>
+        </div>
+        <div id="outline-body" class="outline-body"></div>
+      </aside>
+
+      <!-- Exit Focus / Immersive Mode Floating Pill -->
+      <button id="btn-exit-focus" class="exit-focus-btn hidden" type="button" title="退出沉浸阅读模式 (Esc)">✕ 退出沉浸</button>
+
+      <!-- Lightweight Selection Floating Toolbar -->
+      <div id="sel-toolbar" class="sel-toolbar hidden" role="toolbar" aria-label="划词快捷操作">
+        <button id="btn-sel-comment" class="sel-tb-btn" type="button" title="添加批注到反重力对话输入框">💬 批注</button>
+        <button id="btn-sel-quote" class="sel-tb-btn" type="button" title="直接引用到反重力对话输入框">📌 引用</button>
+        <button id="btn-sel-copy" class="sel-tb-btn" type="button" title="复制选中内容">📋 复制</button>
+        <button id="btn-sel-search" class="sel-tb-btn" type="button" title="在当前文档内搜索">🔍 搜</button>
+      </div>
+
+      <!-- Context-Aware Custom Right-Click Menu -->
+      <div id="ctx-menu" class="ctx-menu hidden" role="menu"></div>
+
+      <!-- Inline AI Comment Popover Modal -->
+      <div id="comment-backdrop" class="modal-backdrop hidden"></div>
+      <div id="comment-modal" class="comment-modal hidden" role="dialog" aria-modal="true" aria-labelledby="comment-modal-title">
+        <div class="comment-modal-header">
+          <span id="comment-modal-title" class="comment-modal-title">💬 添加批注到对话</span>
+          <span id="comment-modal-loc" class="comment-modal-loc"></span>
+          <button id="btn-comment-close" class="icon-btn" type="button" title="关闭 (Esc)">✕</button>
+        </div>
+        <div id="comment-quote-preview" class="comment-quote-preview"></div>
+        <textarea id="comment-input" class="comment-input" rows="3" placeholder="输入你的批注、修改意见或问题（Ctrl+Enter 挂入反重力输入框）…"></textarea>
+        <div class="comment-modal-footer">
+          <button id="btn-comment-copy" class="btn btn-sm" type="button" title="复制带出处的批注文本">复制为引用</button>
+          <div class="comment-modal-actions">
+            <button id="btn-comment-cancel" class="btn btn-sm" type="button">取消</button>
+            <button id="btn-comment-submit" class="btn btn-sm btn-primary" type="button">挂入输入框</button>
+          </div>
+        </div>
+      </div>
 
       <div id="toast" class="toast hidden"></div>
     </div>

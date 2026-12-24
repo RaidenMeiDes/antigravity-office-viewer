@@ -608,6 +608,20 @@ async function run() {
     assert.ok(loopbackUiHtml.includes('id="btn-update-copy"'), 'UI HTML must include #btn-update-copy');
     assert.ok(loopbackUiHtml.includes('id="btn-update-open"'), 'UI HTML must include #btn-update-open');
     assert.ok(loopbackUiHtml.includes('id="menu-check-update"'), 'UI HTML must include #menu-check-update');
+    for (const reqId of [
+      'ctx-menu',
+      'sel-toolbar',
+      'comment-modal',
+      'outline-drawer',
+      'btn-outline-toggle',
+      'btn-exit-focus',
+      'toggle-ctx-menu',
+      'toggle-sel-toolbar',
+      'toggle-sync-title',
+      'toggle-remember-progress',
+    ]) {
+      assert.ok(loopbackUiHtml.includes(`id="${reqId}"`), `UI HTML must include #${reqId}`);
+    }
 
     // Update-check & allowlisted open-release verification
     const unauthUpdate = await fetch(`${baseUrl}/api/update-check`);

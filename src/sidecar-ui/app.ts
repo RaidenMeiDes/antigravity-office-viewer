@@ -1,4 +1,20 @@
 import { renderAsync } from 'docx-preview';
+import {
+  AI_QUICK_PRESETS,
+  ContextMenuItem,
+  FeatureSettings,
+  OutlineItem,
+  buildSidecarViewLink,
+  extractWordOutlineItems,
+  formatCitationText,
+  loadFeatureSettings,
+  loadReadingProgress,
+  renderContextMenu,
+  saveFeatureSettings,
+  saveReadingProgress,
+  submitArtifactComment,
+  syncHostTabTitle,
+} from './enhancements.js';
 
 interface PdfEngine {
   getDocument: (src: any) => { promise: Promise<any>; destroy?: () => void };
@@ -45,8 +61,13 @@ declare global {
     __OFFICE_PDF_ENGINE__?: PdfEngine;
     __OFFICE_PDF_ENGINE_SRC__?: string;
     sidecar?: {
+      conversationId?: string | null;
       getWorkspaceUris?: () => Promise<string[]>;
       onWorkspaceChange?: (cb: (uris: string[]) => void) => () => void;
+      ui?: {
+        addArtifactComment?: (payload: Record<string, unknown>) => void;
+        setTabTitle?: (title: string | null) => void;
+      };
     };
   }
 }
@@ -285,6 +306,7 @@ window.addEventListener('error', (ev) => {
 const $ = <T extends HTMLElement>(id: string): T =>
   document.getElementById(id) as T;
 
+const elRoot = $('root');
 const elStage = $('stage');
 const elHomeView = $('home-view');
 const elLoadingView = $('loading-view');
@@ -317,6 +339,7 @@ const elExcelControls = $('excel-controls');
 const elPptControls = $('ppt-controls');
 const elPptNavControls = $('ppt-nav-controls');
 const elSearchToggle = $('btn-search-toggle');
+const elBtnOutlineToggle = $('btn-outline-toggle');
 const elSearchBar = $('search-bar');
 const elSearchInput = $<HTMLInputElement>('doc-search-input');
 const elSearchHint = $('search-hint');
@@ -328,7 +351,24 @@ const elUpdateBanner = $('update-banner');
 const elUpdateBannerText = $('update-banner-text');
 const elMoreMenu = $('more-menu');
 const elBtnMore = $('btn-more');
+const elMenuFocusMode = $('menu-focus-mode');
 const elMenuCheckUpdate = $('menu-check-update');
+const elToggleCtxMenu = $('toggle-ctx-menu');
+const elToggleSelToolbar = $('toggle-sel-toolbar');
+const elToggleSyncTitle = $('toggle-sync-title');
+const elToggleRememberProgress = $('toggle-remember-progress');
+const elOutlineBackdrop = $('outline-backdrop');
+const elOutlineDrawer = $('outline-drawer');
+const elOutlineTitle = $('outline-title');
+const elOutlineBody = $('outline-body');
+const elBtnExitFocus = $('btn-exit-focus');
+const elSelToolbar = $('sel-toolbar');
+const elCtxMenu = $('ctx-menu');
+const elCommentBackdrop = $('comment-backdrop');
+const elCommentModal = $('comment-modal');
+const elCommentLoc = $('comment-modal-loc');
+const elCommentQuotePreview = $('comment-quote-preview');
+const elCommentInput = $<HTMLTextAreaElement>('comment-input');
 const elMenuZoomRow = $('menu-zoom-row');
 const elMenuReveal = $('menu-reveal');
 const elMenuWatch = $('menu-watch');
@@ -717,9 +757,14 @@ function showView(
     !(isDoc && (state.currentKind === 'word' || isActivePdfMode())),
   );
   elSearchToggle.classList.toggle('hidden', !isDoc);
+  elBtnOutlineToggle.classList.toggle('hidden', !isDoc);
+  elMenuFocusMode.classList.toggle('hidden', !isDoc);
 
   if (!isDoc) {
     elSearchBar.classList.add('hidden');
+    hideContextMenu();
+    hideSelectionToolbar();
+    toggleOutlineDrawer(false);
   }
   updateSearchNavButtons();
 }
@@ -742,10 +787,12 @@ function updateHeader(name?: string, ext?: string): void {
     elFileBadge.textContent = 'Office 预览';
     elFileBadge.title = '';
     elExtPill.classList.add('hidden');
+    syncHostTabTitle(null, featureSettings.syncTabTitle);
     return;
   }
   elFileBadge.textContent = name;
   elFileBadge.title = state.currentPath || name;
+  syncHostTabTitle(name, featureSettings.syncTabTitle);
   if (ext) {
     elExtPill.textContent = ext.replace('.', '').toUpperCase();
     elExtPill.classList.remove('hidden');
@@ -766,9 +813,14 @@ function toggleDrawer(open?: boolean): void {
 }
 
 function returnHome(): void {
+  saveCurrentReadingProgress();
   loadSeq++;
   destroyPdfViewer();
   hideActiveBanner();
+  hideContextMenu();
+  hideSelectionToolbar();
+  toggleOutlineDrawer(false);
+  if (focusMode) setFocusMode(false);
   elMoreMenu.classList.add('hidden');
   elSearchBar.classList.add('hidden');
   elSearchInput.value = '';
@@ -2073,6 +2125,7 @@ function appendExcelRowsToTbody(
       Array.isArray(rowNumbers) && typeof rowNumbers[localR] === 'number'
         ? rowNumbers[localR]
         : globalR + 1;
+    tr.dataset.displayRow = String(displayNum);
     rowNum.textContent = String(displayNum);
     tr.appendChild(rowNum);
 
@@ -2080,6 +2133,7 @@ function appendExcelRowsToTbody(
       const key = `${globalR}:${c}`;
       if (useMerges && skipCells.has(key)) continue;
       const td = document.createElement('td');
+      td.dataset.colIdx = String(c);
       const val = rowData[c] ?? '';
       td.textContent = val;
       td.title = val;
@@ -2151,6 +2205,7 @@ function renderExcelPayload(payload: any): void {
 
   for (let c = 0; c < cols; c++) {
     const th = document.createElement('th');
+    th.dataset.colIdx = String(c);
     th.textContent = colIndexToLetter(c);
     headRow.appendChild(th);
   }
@@ -2587,6 +2642,13 @@ function renderCurrentSlide(): void {
     btn.classList.toggle('active', idx === state.pptSlideIdx);
   });
 
+  if (state.currentPath && state.currentKind === 'ppt' && featureSettings.rememberProgress) {
+    saveReadingProgress(state.currentPath, { pptSlideIdx: state.pptSlideIdx });
+  }
+  if (!elOutlineDrawer.classList.contains('hidden')) {
+    void populateOutlineDrawer();
+  }
+
   if (!isOutline && state.searchQuery.trim()) {
     highlightTextInElement(stageEl, state.searchQuery, false);
     if (state.pptShowNotes) {
@@ -2722,13 +2784,30 @@ async function loadLocalFile(
   const sameFile =
     state.currentPath &&
     state.currentPath.toLowerCase() === cleanedPath.toLowerCase();
+  if (!sameFile && state.currentPath) {
+    saveCurrentReadingProgress();
+  }
+  const savedProgress =
+    !sameFile && !options?.preserveScroll && featureSettings.rememberProgress
+      ? loadReadingProgress(cleanedPath)
+      : null;
+  const effectiveSheet = sheet || savedProgress?.excelSheet;
+  const effectiveSlide =
+    initialSlide ??
+    (typeof savedProgress?.pptSlideIdx === 'number'
+      ? savedProgress.pptSlideIdx + 1
+      : null);
   const wordScrollTop = options?.preserveScroll ? elWordView.scrollTop : 0;
   const excelScrollWrap = $('excel-grid-wrap');
   const excelScrollTop = options?.preserveScroll ? excelScrollWrap.scrollTop : 0;
-  const pdfScrollTop = options?.preserveScroll ? elPdfView.scrollTop : 0;
+  const pdfScrollTop = options?.preserveScroll
+    ? elPdfView.scrollTop
+    : savedProgress?.pdfScrollTop;
 
   state.uploadedFile = null;
   hideActiveBanner();
+  hideContextMenu();
+  hideSelectionToolbar();
 
   if (!sameFile) {
     destroyPdfViewer();
@@ -2795,7 +2874,9 @@ async function loadLocalFile(
           await loadPdfDocument(
             meta.path,
             'word',
-            options?.preserveScroll ? pdfScrollTop : undefined,
+            typeof pdfScrollTop === 'number' && pdfScrollTop > 0
+              ? pdfScrollTop
+              : undefined,
           );
         } else if (meta.ext === '.docx' && rawBuf) {
           state.wordEngine = 'docx';
@@ -2853,7 +2934,9 @@ async function loadLocalFile(
         await loadPdfDocument(
           meta.path,
           'ppt',
-          options?.preserveScroll ? pdfScrollTop : undefined,
+          typeof pdfScrollTop === 'number' && pdfScrollTop > 0
+            ? pdfScrollTop
+            : undefined,
         );
       } else {
         const data = await apiFetch(
@@ -2861,7 +2944,7 @@ async function loadLocalFile(
         );
         if (seq !== loadSeq) return;
         state.pptEngine = 'slide';
-        renderPptPayload(data, initialSlide);
+        renderPptPayload(data, effectiveSlide);
         await renderPptView();
         if (seq !== loadSeq) return;
         showToast('已先以幻灯片模式打开，正在后台生成原版 PDF…');
@@ -2892,7 +2975,7 @@ async function loadLocalFile(
         offset: String(offset),
         limit: '300',
       });
-      if (sheet) query.set('sheet', sheet);
+      if (effectiveSheet) query.set('sheet', effectiveSheet);
       if (state.excelFilter.trim()) query.set('q', state.excelFilter.trim());
       const data = await apiFetch(`/api/load?${query.toString()}`);
       if (seq !== loadSeq) return;
@@ -2929,7 +3012,7 @@ async function loadLocalFile(
         renderExcelPayload(data);
       } else if (data.kind === 'ppt') {
         destroyPdfViewer();
-        renderPptPayload(data, initialSlide);
+        renderPptPayload(data, effectiveSlide);
         await renderPptView();
       } else {
         throw new Error(`无法识别的文档类型: ${String(data.kind || 'unknown')}`);
@@ -2946,6 +3029,26 @@ async function loadLocalFile(
         elWordView.scrollTop = wordScrollTop;
         excelScrollWrap.scrollTop = excelScrollTop;
       });
+    } else if (savedProgress) {
+      requestAnimationFrame(() => {
+        if (
+          state.currentKind === 'word' &&
+          !isActivePdfMode() &&
+          typeof savedProgress.wordScrollTop === 'number' &&
+          savedProgress.wordScrollTop > 0
+        ) {
+          elWordView.scrollTop = savedProgress.wordScrollTop;
+        } else if (
+          state.currentKind === 'excel' &&
+          typeof savedProgress.excelScrollTop === 'number' &&
+          savedProgress.excelScrollTop > 0
+        ) {
+          excelScrollWrap.scrollTop = savedProgress.excelScrollTop;
+        }
+      });
+    }
+    if (!elOutlineDrawer.classList.contains('hidden')) {
+      void populateOutlineDrawer();
     }
   } catch (err: any) {
     if (seq === loadSeq && !options?.silent) {
@@ -3500,8 +3603,58 @@ $('btn-ppt-notes').addEventListener('click', () => {
   renderCurrentSlide();
 });
 
-// Global keyboard shortcuts (Ctrl+F, Ctrl+Zoom, Esc, Left/Right PPT nav)
+// Global keyboard shortcuts (Ctrl+F, Ctrl+Zoom, Alt+Z Focus Mode, Esc, Left/Right PPT nav)
 document.addEventListener('keydown', (e) => {
+  if (e.defaultPrevented) return;
+
+  if (e.key === 'Escape') {
+    if (!elCtxMenu.classList.contains('hidden')) {
+      hideContextMenu();
+      return;
+    }
+    if (!elCommentModal.classList.contains('hidden')) {
+      closeCommentModal();
+      return;
+    }
+    if (!elOutlineDrawer.classList.contains('hidden')) {
+      toggleOutlineDrawer(false);
+      return;
+    }
+    if (!elDrawer.classList.contains('hidden')) {
+      toggleDrawer(false);
+      return;
+    }
+    if (!elMoreMenu.classList.contains('hidden')) {
+      elMoreMenu.classList.add('hidden');
+      return;
+    }
+    if (!elSearchBar.classList.contains('hidden')) {
+      closeSearchBar();
+      return;
+    }
+    if (focusMode) {
+      setFocusMode(false);
+      return;
+    }
+  }
+
+  const keyTarget = e.target as HTMLElement | null;
+  const isEditable = Boolean(
+    keyTarget &&
+      (keyTarget.tagName === 'INPUT' ||
+        keyTarget.tagName === 'TEXTAREA' ||
+        keyTarget.tagName === 'SELECT' ||
+        keyTarget.isContentEditable),
+  );
+
+  if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'z') {
+    if (!isEditable && state.currentKind) {
+      e.preventDefault();
+      setFocusMode(!focusMode);
+    }
+    return;
+  }
+
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
     if (state.currentKind) {
       e.preventDefault();
@@ -3531,31 +3684,8 @@ document.addEventListener('keydown', (e) => {
     }
   }
 
-  if (e.key === 'Escape') {
-    if (!elDrawer.classList.contains('hidden')) {
-      toggleDrawer(false);
-      return;
-    }
-    if (!elMoreMenu.classList.contains('hidden')) {
-      elMoreMenu.classList.add('hidden');
-      return;
-    }
-    if (!elSearchBar.classList.contains('hidden')) {
-      closeSearchBar();
-      return;
-    }
-  }
-
   if (elPptView.classList.contains('hidden') || state.pptEngine !== 'slide') return;
-  const target = e.target as HTMLElement | null;
-  if (
-    target &&
-    (target.tagName === 'INPUT' ||
-      target.tagName === 'TEXTAREA' ||
-      target.isContentEditable)
-  ) {
-    return;
-  }
+  if (isEditable) return;
   if (e.key === 'ArrowLeft') {
     state.pptSlideIdx--;
     renderCurrentSlide();
@@ -3563,6 +3693,1074 @@ document.addEventListener('keydown', (e) => {
     state.pptSlideIdx++;
     renderCurrentSlide();
   }
+});
+
+// ==================== Enhancements: Feature Toggles, Focus Mode, Comments, Selection Toolbar, Smart Context Menu, Outline Drawer & Progress Memory ====================
+
+let featureSettings: FeatureSettings = loadFeatureSettings();
+let focusMode = false;
+let pendingCommentCtx: {
+  selection: string;
+  locationLabel?: string;
+  sheet?: string;
+  slide?: number;
+} | null = null;
+let selToolbarTimer: number | null = null;
+let progressSaveTimer: number | null = null;
+
+function setTogglePill(btn: HTMLElement, enabled: boolean): void {
+  const pill = btn.querySelector('.toggle-pill');
+  if (!pill) return;
+  pill.textContent = enabled ? '开' : '关';
+  pill.classList.toggle('on', enabled);
+  pill.classList.toggle('off', !enabled);
+}
+
+function syncFeatureToggleButtons(): void {
+  setTogglePill(elToggleCtxMenu, featureSettings.customContextMenu);
+  setTogglePill(elToggleSelToolbar, featureSettings.selectionToolbar);
+  setTogglePill(elToggleSyncTitle, featureSettings.syncTabTitle);
+  setTogglePill(elToggleRememberProgress, featureSettings.rememberProgress);
+}
+
+function wireFeatureToggle(
+  btn: HTMLElement,
+  key: keyof FeatureSettings,
+  label: string,
+  onChanged?: (enabled: boolean) => void,
+): void {
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const next = !featureSettings[key];
+    featureSettings = saveFeatureSettings({ [key]: next });
+    syncFeatureToggleButtons();
+    onChanged?.(next);
+    showToast(`${label}：${next ? '已开启' : '已关闭'}`);
+  });
+}
+
+syncFeatureToggleButtons();
+wireFeatureToggle(elToggleCtxMenu, 'customContextMenu', '自定义右键菜单', (on) => {
+  if (!on) hideContextMenu();
+});
+wireFeatureToggle(elToggleSelToolbar, 'selectionToolbar', '划词悬浮工具条', (on) => {
+  if (!on) hideSelectionToolbar();
+});
+wireFeatureToggle(elToggleSyncTitle, 'syncTabTitle', '标签页同步文件名', (on) => {
+  syncHostTabTitle(state.currentName || null, on);
+});
+wireFeatureToggle(elToggleRememberProgress, 'rememberProgress', '记住上次阅读进度', (on) => {
+  if (on) saveCurrentReadingProgress();
+});
+
+function setFocusMode(enabled: boolean): void {
+  focusMode = enabled && Boolean(state.currentKind);
+  elRoot.classList.toggle('focus-mode', focusMode);
+  elBtnExitFocus.classList.toggle('hidden', !focusMode);
+  elMenuFocusMode.textContent = focusMode
+    ? '🖥 退出沉浸阅读 (Esc)'
+    : '🖥 沉浸阅读模式 (Alt+Z)';
+  elMoreMenu.classList.add('hidden');
+  hideContextMenu();
+  hideSelectionToolbar();
+  requestAnimationFrame(() => {
+    applyActiveZoom();
+    rescalePptStage();
+  });
+}
+
+elMenuFocusMode.addEventListener('click', () => setFocusMode(!focusMode));
+elBtnExitFocus.addEventListener('click', () => setFocusMode(false));
+
+function hideContextMenu(): void {
+  elCtxMenu.classList.add('hidden');
+}
+
+function hideSelectionToolbar(): void {
+  elSelToolbar.classList.add('hidden');
+}
+
+function getCurrentPdfPage(target?: EventTarget | null): number {
+  const fromTarget = (target as HTMLElement | null)?.closest?.(
+    '.pdf-page-shell',
+  ) as HTMLElement | null;
+  const targetPage = Number(fromTarget?.dataset?.pageNum || 0);
+  if (targetPage > 0) return targetPage;
+
+  const shells = Array.from(
+    elPdfPages.querySelectorAll('.pdf-page-shell'),
+  ) as HTMLElement[];
+  if (shells.length === 0) return 1;
+  const probeY = elPdfView.scrollTop + elPdfView.clientHeight * 0.25;
+  let bestPage = 1;
+  for (const s of shells) {
+    const pNum = Number(s.dataset.pageNum || 0);
+    if (s.offsetTop <= probeY) bestPage = pNum || bestPage;
+    else break;
+  }
+  return bestPage;
+}
+
+function getLocationContext(target?: EventTarget | null): {
+  locationLabel?: string;
+  sheet?: string;
+  slide?: number;
+} {
+  if (isActivePdfMode()) {
+    const p = getCurrentPdfPage(target);
+    if (state.currentKind === 'ppt') {
+      return { locationLabel: `第 ${p} 页`, slide: p };
+    }
+    return { locationLabel: `第 ${p} 页` };
+  }
+  if (state.currentKind === 'ppt') {
+    const s = state.pptSlideIdx + 1;
+    const total = state.pptPayload?.slides?.length || 0;
+    return {
+      locationLabel: total > 0 ? `Slide ${s}/${total}` : `Slide ${s}`,
+      slide: s,
+    };
+  }
+  if (state.currentKind === 'excel') {
+    const sheet = state.excelPayload?.activeSheet || undefined;
+    return { locationLabel: sheet ? `工作表 ${sheet}` : undefined, sheet };
+  }
+  return {
+    locationLabel: state.wordEngine === 'reading' ? '纯文阅读' : 'Word 文档',
+  };
+}
+
+function openCommentModal(ctx: {
+  selection: string;
+  locationLabel?: string;
+  sheet?: string;
+  slide?: number;
+}): void {
+  hideContextMenu();
+  hideSelectionToolbar();
+  pendingCommentCtx = ctx;
+  elCommentLoc.textContent = ctx.locationLabel
+    ? `${state.currentName || '当前文档'} · ${ctx.locationLabel}`
+    : state.currentName || '当前文档';
+  elCommentQuotePreview.textContent = ctx.selection;
+  elCommentInput.value = '';
+  elCommentBackdrop.classList.remove('hidden');
+  elCommentModal.classList.remove('hidden');
+  window.setTimeout(() => elCommentInput.focus(), 20);
+}
+
+function closeCommentModal(): void {
+  pendingCommentCtx = null;
+  elCommentBackdrop.classList.add('hidden');
+  elCommentModal.classList.add('hidden');
+}
+
+async function sendCommentToHost(
+  ctx: {
+    selection: string;
+    locationLabel?: string;
+    sheet?: string;
+    slide?: number;
+  },
+  commentText: string,
+): Promise<void> {
+  const result = await submitArtifactComment({
+    filePath: state.currentPath,
+    fileName: state.currentName || '未命名文档',
+    locationLabel: ctx.locationLabel,
+    selection: ctx.selection,
+    comment: commentText,
+    sheet: ctx.sheet,
+    slide: ctx.slide,
+    copyFn: copyTextToClipboard,
+  });
+  if (result === 'host') {
+    showToast('已挂入反重力对话输入框');
+  } else if (result === 'clipboard') {
+    showToast('已复制批注引用，粘贴到对话即可使用');
+  } else {
+    showToast('操作失败，请重试');
+  }
+}
+
+$('btn-comment-close').addEventListener('click', closeCommentModal);
+$('btn-comment-cancel').addEventListener('click', closeCommentModal);
+elCommentBackdrop.addEventListener('click', closeCommentModal);
+
+$('btn-comment-submit').addEventListener('click', () => {
+  if (!pendingCommentCtx) return;
+  const ctx = pendingCommentCtx;
+  const note = elCommentInput.value.trim() || '请查看并处理以下文档内容：';
+  closeCommentModal();
+  void sendCommentToHost(ctx, note);
+});
+
+$('btn-comment-copy').addEventListener('click', () => {
+  if (!pendingCommentCtx) return;
+  const note = elCommentInput.value.trim();
+  const source = pendingCommentCtx.locationLabel
+    ? `${state.currentName || '当前文档'} · ${pendingCommentCtx.locationLabel}`
+    : state.currentName || '当前文档';
+  const citation = formatCitationText(
+    pendingCommentCtx.selection,
+    source,
+    state.currentPath,
+  );
+  const full = note ? `${note}\n\n${citation}` : citation;
+  void copyTextToClipboard(full).then((ok) => {
+    showToast(ok ? '已复制带出处的引用' : '复制失败');
+  });
+});
+
+elCommentInput.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    e.preventDefault();
+    $('btn-comment-submit').click();
+  }
+});
+
+// Lightweight Selection Floating Toolbar
+function getActiveSelectionContext(): {
+  text: string;
+  rect: DOMRect;
+  locationLabel?: string;
+  sheet?: string;
+  slide?: number;
+} | null {
+  if (!state.currentKind) return null;
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
+  const text = sel.toString().trim();
+  if (!text) return null;
+  const anchorEl =
+    sel.anchorNode instanceof HTMLElement
+      ? sel.anchorNode
+      : sel.anchorNode?.parentElement;
+  if (!anchorEl || !elStage.contains(anchorEl)) return null;
+  if (
+    anchorEl.closest(
+      'input, textarea, select, [contenteditable="true"], .ctx-menu, .comment-modal, .sel-toolbar',
+    )
+  ) {
+    return null;
+  }
+  const rect = sel.getRangeAt(0).getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) return null;
+  return { text, rect, ...getLocationContext(anchorEl) };
+}
+
+function updateSelectionToolbar(): void {
+  if (!featureSettings.selectionToolbar || !elCtxMenu.classList.contains('hidden')) {
+    hideSelectionToolbar();
+    return;
+  }
+  const ctx = getActiveSelectionContext();
+  if (!ctx) {
+    hideSelectionToolbar();
+    return;
+  }
+  elSelToolbar.classList.remove('hidden');
+  elSelToolbar.style.left = '0px';
+  elSelToolbar.style.top = '0px';
+  const tbRect = elSelToolbar.getBoundingClientRect();
+  const idealLeft = ctx.rect.left + ctx.rect.width / 2 - tbRect.width / 2;
+  const left = Math.max(8, Math.min(idealLeft, window.innerWidth - tbRect.width - 8));
+  const top =
+    ctx.rect.top >= tbRect.height + 12
+      ? ctx.rect.top - tbRect.height - 8
+      : Math.min(window.innerHeight - tbRect.height - 8, ctx.rect.bottom + 8);
+  elSelToolbar.style.left = `${Math.round(left)}px`;
+  elSelToolbar.style.top = `${Math.round(Math.max(8, top))}px`;
+}
+
+function scheduleSelectionToolbarUpdate(): void {
+  if (selToolbarTimer !== null) window.clearTimeout(selToolbarTimer);
+  selToolbarTimer = window.setTimeout(() => {
+    selToolbarTimer = null;
+    updateSelectionToolbar();
+  }, 60);
+}
+
+document.addEventListener('mouseup', (e) => {
+  const target = e.target as HTMLElement | null;
+  if (elSelToolbar.contains(target)) return;
+  scheduleSelectionToolbarUpdate();
+});
+document.addEventListener('keyup', (e) => {
+  if (e.key === 'Shift' || e.key.startsWith('Arrow')) {
+    scheduleSelectionToolbarUpdate();
+  }
+});
+document.addEventListener('mousedown', (e) => {
+  const target = e.target as Node | null;
+  if (target && !elCtxMenu.contains(target)) hideContextMenu();
+  if (target && !elSelToolbar.contains(target)) hideSelectionToolbar();
+});
+
+elSelToolbar.addEventListener('mousedown', (e) => {
+  // Keep browser text selection alive when clicking toolbar buttons
+  e.preventDefault();
+});
+
+$('btn-sel-comment').addEventListener('click', () => {
+  const ctx = getActiveSelectionContext();
+  if (!ctx) return;
+  openCommentModal({
+    selection: ctx.text,
+    locationLabel: ctx.locationLabel,
+    sheet: ctx.sheet,
+    slide: ctx.slide,
+  });
+});
+
+$('btn-sel-quote').addEventListener('click', () => {
+  const ctx = getActiveSelectionContext();
+  if (!ctx) return;
+  hideSelectionToolbar();
+  void sendCommentToHost(
+    {
+      selection: ctx.text,
+      locationLabel: ctx.locationLabel,
+      sheet: ctx.sheet,
+      slide: ctx.slide,
+    },
+    '请查看以下文档摘录：',
+  );
+});
+
+$('btn-sel-copy').addEventListener('click', () => {
+  const ctx = getActiveSelectionContext();
+  if (!ctx) return;
+  hideSelectionToolbar();
+  void copyTextToClipboard(ctx.text).then((ok) => {
+    showToast(ok ? '已复制选中文本' : '复制失败');
+  });
+});
+
+$('btn-sel-search').addEventListener('click', () => {
+  const ctx = getActiveSelectionContext();
+  if (!ctx) return;
+  hideSelectionToolbar();
+  const q = ctx.text.slice(0, 80);
+  openSearchBar();
+  elSearchInput.value = q;
+  executeSearchQuery(q);
+});
+
+// Shared doc-level context menu actions
+function buildCommonDocMenuItems(): ContextMenuItem[] {
+  const items: ContextMenuItem[] = [];
+  if (state.currentPath) {
+    items.push(
+      {
+        icon: '📋',
+        label: '复制文件路径',
+        onClick: () => {
+          void copyTextToClipboard(state.currentPath || '').then((ok) => {
+            showToast(ok ? '已复制文件路径' : '复制失败');
+          });
+        },
+      },
+      {
+        icon: '🔗',
+        label: '复制 sidecar:// 预览链接',
+        onClick: () => {
+          const link = buildSidecarViewLink(state.currentPath || '', {
+            sheet:
+              state.currentKind === 'excel'
+                ? state.excelPayload?.activeSheet
+                : undefined,
+            slide:
+              state.currentKind === 'ppt' && !isActivePdfMode()
+                ? state.pptSlideIdx + 1
+                : undefined,
+          });
+          void copyTextToClipboard(link).then((ok) => {
+            showToast(ok ? '已复制 sidecar:// 链接' : '复制失败');
+          });
+        },
+      },
+      {
+        icon: '↗',
+        label: '用系统默认软件打开',
+        onClick: () => void triggerOpenExternal('open'),
+      },
+      {
+        icon: '📁',
+        label: '在资源管理器中定位',
+        onClick: () => void triggerOpenExternal('reveal'),
+      },
+    );
+  }
+  return items;
+}
+
+function buildCopyExcelColumnItems(colIdx: number): string {
+  const rows: string[][] = state.excelPayload?.rows || [];
+  return rows.map((r) => String(r[colIdx] ?? '')).join('\n');
+}
+
+function copyExcelMarkdownView(): void {
+  ($('btn-excel-copy-md') as HTMLButtonElement).click();
+}
+
+// Context-aware custom right-click menu — strictly scoped to #stage in bubble phase
+// so native menus and third-party right-click plugins are never overridden outside #stage
+elStage.addEventListener('contextmenu', (e) => {
+  if (
+    e.defaultPrevented ||
+    !featureSettings.customContextMenu ||
+    e.shiftKey ||
+    e.ctrlKey ||
+    e.altKey ||
+    !state.currentKind
+  ) {
+    return;
+  }
+  const target = e.target as HTMLElement | null;
+  if (
+    target &&
+    target.closest('input, textarea, select, [contenteditable="true"]')
+  ) {
+    return;
+  }
+
+  e.preventDefault();
+  elMoreMenu.classList.add('hidden');
+  hideSelectionToolbar();
+
+  const items: ContextMenuItem[] = [];
+  const selCtx = getActiveSelectionContext();
+
+  // Case A: Non-empty text selection
+  if (selCtx) {
+    const sourceLabel = selCtx.locationLabel
+      ? `${state.currentName || '当前文档'} · ${selCtx.locationLabel}`
+      : state.currentName || '当前文档';
+    items.push(
+      {
+        icon: '💬',
+        label: '添加批注到对话',
+        onClick: () =>
+          openCommentModal({
+            selection: selCtx.text,
+            locationLabel: selCtx.locationLabel,
+            sheet: selCtx.sheet,
+            slide: selCtx.slide,
+          }),
+      },
+      {
+        icon: '📌',
+        label: '直接引用到对话',
+        onClick: () =>
+          void sendCommentToHost(
+            {
+              selection: selCtx.text,
+              locationLabel: selCtx.locationLabel,
+              sheet: selCtx.sheet,
+              slide: selCtx.slide,
+            },
+            '请查看以下文档摘录：',
+          ),
+      },
+      {
+        type: 'submenu',
+        icon: '✨',
+        label: 'AI 快捷指令',
+        children: AI_QUICK_PRESETS.map((preset) => ({
+          icon: preset.icon,
+          label: preset.label,
+          onClick: () =>
+            void sendCommentToHost(
+              {
+                selection: selCtx.text,
+                locationLabel: selCtx.locationLabel,
+                sheet: selCtx.sheet,
+                slide: selCtx.slide,
+              },
+              preset.prompt,
+            ),
+        })),
+      },
+      { type: 'divider' },
+      {
+        icon: '📋',
+        label: '复制',
+        hint: 'Ctrl+C',
+        onClick: () => {
+          void copyTextToClipboard(selCtx.text).then((ok) => {
+            showToast(ok ? '已复制选中文本' : '复制失败');
+          });
+        },
+      },
+      {
+        icon: '📋',
+        label: '带出处复制',
+        onClick: () => {
+          const cited = formatCitationText(
+            selCtx.text,
+            sourceLabel,
+            state.currentPath,
+          );
+          void copyTextToClipboard(cited).then((ok) => {
+            showToast(ok ? '已复制带出处的引用' : '复制失败');
+          });
+        },
+      },
+      {
+        icon: '🔍',
+        label: '在文档内搜索',
+        onClick: () => {
+          const q = selCtx.text.slice(0, 80);
+          openSearchBar();
+          elSearchInput.value = q;
+          executeSearchQuery(q);
+        },
+      },
+    );
+    renderContextMenu(elCtxMenu, items, e.clientX, e.clientY, hideContextMenu);
+    return;
+  }
+
+  // Case B: Excel cell / header / row number
+  if (state.currentKind === 'excel') {
+    const sheetName = state.excelPayload?.activeSheet || 'Sheet';
+    const td = target?.closest('td') as HTMLTableCellElement | null;
+    const th = target?.closest('th') as HTMLTableCellElement | null;
+    const tr = td?.parentElement as HTMLTableRowElement | null;
+    const rows: string[][] = state.excelPayload?.rows || [];
+    const loadedCount = rows.length;
+
+    if (td && !td.classList.contains('row-num') && elExcelTable.contains(td)) {
+      const rowIdx = Number(tr?.dataset.rowIdx ?? -1);
+      const colIdx = Number(td.dataset.colIdx ?? -1);
+      const displayRow = tr?.dataset.displayRow || String(rowIdx + 1);
+      const colLetter = colIdx >= 0 ? colIndexToLetter(colIdx) : '?';
+      const cellVal = td.textContent || '';
+      const coord = `${sheetName}!${colLetter}${displayRow}`;
+      const rowData = rows[rowIdx] || [];
+
+      items.push(
+        {
+          icon: '💬',
+          label: `批注此单元格 (${coord})`,
+          onClick: () =>
+            openCommentModal({
+              selection: `${coord}: ${cellVal || '(空)'}`,
+              locationLabel: coord,
+              sheet: sheetName,
+            }),
+        },
+        {
+          icon: '💬',
+          label: `批注第 ${displayRow} 行到对话`,
+          onClick: () =>
+            openCommentModal({
+              selection: rowData.join(' | '),
+              locationLabel: `${sheetName} 第 ${displayRow} 行`,
+              sheet: sheetName,
+            }),
+        },
+        { type: 'divider' },
+        {
+          icon: '📋',
+          label: '复制单元格',
+          onClick: () => {
+            void copyTextToClipboard(cellVal).then((ok) => {
+              showToast(ok ? `已复制: ${cellVal.slice(0, 40)}` : '复制失败');
+            });
+          },
+        },
+        {
+          icon: '📋',
+          label: `复制第 ${displayRow} 行`,
+          onClick: () => {
+            void copyTextToClipboard(rowData.join('\t')).then((ok) => {
+              showToast(ok ? `已复制第 ${displayRow} 行` : '复制失败');
+            });
+          },
+        },
+      );
+      if (colIdx >= 0) {
+        items.push({
+          icon: '📋',
+          label: `复制 ${colLetter} 列（已加载 ${loadedCount} 行）`,
+          onClick: () => {
+            void copyTextToClipboard(buildCopyExcelColumnItems(colIdx)).then((ok) => {
+              showToast(ok ? `已复制 ${colLetter} 列` : '复制失败');
+            });
+          },
+        });
+      }
+      items.push({
+        icon: '📝',
+        label: '复制当前视图为 Markdown',
+        onClick: copyExcelMarkdownView,
+      });
+      if (cellVal.trim()) {
+        items.push({
+          icon: '🔍',
+          label: '按此值筛选本表',
+          onClick: () => {
+            const q = cellVal.trim();
+            openSearchBar();
+            elSearchInput.value = q;
+            executeSearchQuery(q);
+          },
+        });
+      }
+    } else if (td && td.classList.contains('row-num') && elExcelTable.contains(td)) {
+      const rowIdx = Number(tr?.dataset.rowIdx ?? -1);
+      const displayRow = tr?.dataset.displayRow || String(rowIdx + 1);
+      const rowData = rows[rowIdx] || [];
+      items.push(
+        {
+          icon: '💬',
+          label: `批注第 ${displayRow} 行到对话`,
+          onClick: () =>
+            openCommentModal({
+              selection: rowData.join(' | '),
+              locationLabel: `${sheetName} 第 ${displayRow} 行`,
+              sheet: sheetName,
+            }),
+        },
+        {
+          icon: '📋',
+          label: `复制第 ${displayRow} 行`,
+          onClick: () => {
+            void copyTextToClipboard(rowData.join('\t')).then((ok) => {
+              showToast(ok ? `已复制第 ${displayRow} 行` : '复制失败');
+            });
+          },
+        },
+      );
+    } else if (th && elExcelTable.contains(th) && th.dataset.colIdx !== undefined) {
+      const colIdx = Number(th.dataset.colIdx);
+      const colLetter = colIndexToLetter(colIdx);
+      items.push({
+        icon: '📋',
+        label: `复制 ${colLetter} 列（已加载 ${loadedCount} 行）`,
+        onClick: () => {
+          void copyTextToClipboard(buildCopyExcelColumnItems(colIdx)).then((ok) => {
+            showToast(ok ? `已复制 ${colLetter} 列` : '复制失败');
+          });
+        },
+      });
+    } else {
+      items.push(
+        {
+          icon: '📝',
+          label: '复制当前视图为 Markdown',
+          onClick: copyExcelMarkdownView,
+        },
+        {
+          icon: '📑',
+          label: '打开工作表目录',
+          onClick: () => toggleOutlineDrawer(true),
+        },
+      );
+    }
+
+    const common = buildCommonDocMenuItems();
+    if (common.length > 0) items.push({ type: 'divider' }, ...common);
+    renderContextMenu(elCtxMenu, items, e.clientX, e.clientY, hideContextMenu);
+    return;
+  }
+
+  // Case C: PPT slide / outline mode (non-PDF)
+  if (state.currentKind === 'ppt' && !isActivePdfMode()) {
+    const slides = state.pptPayload?.slides || [];
+    const total = slides.length;
+    const slide = slides[state.pptSlideIdx];
+    const slideNum = state.pptSlideIdx + 1;
+    const loc = total > 0 ? `Slide ${slideNum}/${total}` : `Slide ${slideNum}`;
+    const excerpt = slide
+      ? `${slide.title || ''}\n${slide.plainText || ''}`.trim()
+      : loc;
+    const hasNotes = Boolean(slide?.notes && slide.notes.trim());
+
+    items.push(
+      {
+        icon: '💬',
+        label: `批注当前页 (${loc}) 到对话`,
+        onClick: () =>
+          openCommentModal({
+            selection: excerpt || loc,
+            locationLabel: loc,
+            slide: slideNum,
+          }),
+      },
+      {
+        icon: '📋',
+        label: '复制当前页文本',
+        onClick: () => {
+          void copyTextToClipboard(excerpt).then((ok) => {
+            showToast(ok ? '已复制当前页文本' : '复制失败');
+          });
+        },
+      },
+      {
+        icon: '📋',
+        label: '复制演讲者备注',
+        disabled: !hasNotes,
+        onClick: () => {
+          void copyTextToClipboard(slide?.notes || '').then((ok) => {
+            showToast(ok ? '已复制演讲者备注' : '复制失败');
+          });
+        },
+      },
+      { type: 'divider' },
+      {
+        icon: '🗒',
+        label: state.pptShowNotes ? '隐藏演讲者备注' : '显示演讲者备注',
+        onClick: () => {
+          state.pptShowNotes = !state.pptShowNotes;
+          renderCurrentSlide();
+        },
+      },
+      {
+        icon: '◀',
+        label: '上一页',
+        disabled: state.pptSlideIdx <= 0,
+        onClick: () => {
+          state.pptSlideIdx--;
+          renderCurrentSlide();
+        },
+      },
+      {
+        icon: '▶',
+        label: '下一页',
+        disabled: total === 0 || state.pptSlideIdx >= total - 1,
+        onClick: () => {
+          state.pptSlideIdx++;
+          renderCurrentSlide();
+        },
+      },
+      {
+        icon: '📑',
+        label: '打开目录大纲',
+        onClick: () => toggleOutlineDrawer(true),
+      },
+      {
+        icon: '🖥',
+        label: focusMode ? '退出沉浸阅读' : '沉浸阅读模式',
+        hint: 'Alt+Z',
+        onClick: () => setFocusMode(!focusMode),
+      },
+    );
+    const common = buildCommonDocMenuItems();
+    if (common.length > 0) items.push({ type: 'divider' }, ...common);
+    renderContextMenu(elCtxMenu, items, e.clientX, e.clientY, hideContextMenu);
+    return;
+  }
+
+  // Case D: Word / PDF / blank area
+  const locCtx = getLocationContext(e.target);
+  if (isActivePdfMode()) {
+    const pNum = getCurrentPdfPage(e.target);
+    const shell = elPdfPages.querySelector(
+      `.pdf-page-shell[data-page-num="${pNum}"]`,
+    ) as HTMLElement | null;
+    const pageText = (shell?.querySelector('.textLayer')?.textContent || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 600);
+    items.push({
+      icon: '💬',
+      label: `批注第 ${pNum} 页到对话`,
+      onClick: () =>
+        openCommentModal({
+          selection: pageText || `第 ${pNum} 页`,
+          locationLabel: `第 ${pNum} 页`,
+          slide: state.currentKind === 'ppt' ? pNum : undefined,
+        }),
+    });
+  } else {
+    items.push({
+      icon: '💬',
+      label: '批注当前文档到对话',
+      onClick: () =>
+        openCommentModal({
+          selection: state.currentName || '当前文档',
+          locationLabel: locCtx.locationLabel,
+        }),
+    });
+  }
+
+  items.push(
+    {
+      icon: '📑',
+      label: '打开目录大纲',
+      onClick: () => toggleOutlineDrawer(true),
+    },
+    {
+      icon: '🖥',
+      label: focusMode ? '退出沉浸阅读' : '沉浸阅读模式',
+      hint: 'Alt+Z',
+      onClick: () => setFocusMode(!focusMode),
+    },
+    {
+      icon: '🔍',
+      label: '搜索文档',
+      hint: 'Ctrl+F',
+      onClick: () => openSearchBar(),
+    },
+  );
+  if (state.currentPath) {
+    items.push({
+      icon: '↻',
+      label: '刷新文档',
+      onClick: () => void refreshCurrentDocument(false),
+    });
+  }
+  const common = buildCommonDocMenuItems();
+  if (common.length > 0) items.push({ type: 'divider' }, ...common);
+  renderContextMenu(elCtxMenu, items, e.clientX, e.clientY, hideContextMenu);
+});
+
+// Collapsible Outline / TOC Drawer
+function toggleOutlineDrawer(open?: boolean): void {
+  elMoreMenu.classList.add('hidden');
+  const shouldOpen = open ?? elOutlineDrawer.classList.contains('hidden');
+  if (shouldOpen) {
+    toggleDrawer(false);
+    elOutlineDrawer.classList.remove('hidden');
+    elOutlineBackdrop.classList.remove('hidden');
+    void populateOutlineDrawer();
+  } else {
+    elOutlineDrawer.classList.add('hidden');
+    elOutlineBackdrop.classList.add('hidden');
+  }
+}
+
+elBtnOutlineToggle.addEventListener('click', () => toggleOutlineDrawer());
+$('btn-outline-close').addEventListener('click', () => toggleOutlineDrawer(false));
+elOutlineBackdrop.addEventListener('click', () => toggleOutlineDrawer(false));
+$('btn-outline-refresh').addEventListener('click', () => void populateOutlineDrawer());
+
+function renderOutlineItemsList(items: OutlineItem[], emptyMsg: string): void {
+  elOutlineBody.innerHTML = '';
+  if (items.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'outline-empty';
+    empty.textContent = emptyMsg;
+    elOutlineBody.appendChild(empty);
+    return;
+  }
+  for (const item of items) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `outline-item level-${Math.max(1, Math.min(4, item.level))}${item.active ? ' active' : ''}`;
+    btn.title = item.title;
+
+    const titleSpan = document.createElement('span');
+    titleSpan.className = 'outline-item-title';
+    titleSpan.textContent = item.title;
+    btn.appendChild(titleSpan);
+
+    if (item.meta) {
+      const metaSpan = document.createElement('span');
+      metaSpan.className = 'outline-item-meta';
+      metaSpan.textContent = item.meta;
+      btn.appendChild(metaSpan);
+    }
+
+    btn.addEventListener('click', () => {
+      item.onSelect();
+      if (window.innerWidth < 720) {
+        toggleOutlineDrawer(false);
+      }
+    });
+    elOutlineBody.appendChild(btn);
+  }
+}
+
+async function resolvePdfBookmarkPage(pdfDoc: any, dest: any): Promise<number | null> {
+  try {
+    let resolved = dest;
+    if (typeof resolved === 'string') {
+      resolved = await pdfDoc.getDestination(resolved);
+    }
+    if (Array.isArray(resolved) && resolved[0]) {
+      const idx = await pdfDoc.getPageIndex(resolved[0]);
+      if (typeof idx === 'number' && idx >= 0) return idx + 1;
+    }
+  } catch {}
+  return null;
+}
+
+function scrollToPdfPage(pageNum: number): void {
+  const shell = elPdfPages.querySelector(
+    `.pdf-page-shell[data-page-num="${pageNum}"]`,
+  ) as HTMLElement | null;
+  shell?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+async function populateOutlineDrawer(): Promise<void> {
+  if (!state.currentKind) {
+    elOutlineTitle.textContent = '文档目录';
+    renderOutlineItemsList([], '请先打开一个文档');
+    return;
+  }
+
+  if (isActivePdfMode() && activePdfDoc) {
+    elOutlineTitle.textContent =
+      state.currentKind === 'ppt' ? 'PDF 页面导航' : 'PDF 目录 / 页码';
+    const pdfDoc = activePdfDoc;
+    const items: OutlineItem[] = [];
+    try {
+      const outline = await pdfDoc.getOutline();
+      const walk = async (nodes: any[], level: number) => {
+        if (!Array.isArray(nodes) || level > 3 || items.length >= 200) return;
+        for (const node of nodes) {
+          if (items.length >= 200) break;
+          const title = String(node?.title || '').trim();
+          const pNum = node?.dest ? await resolvePdfBookmarkPage(pdfDoc, node.dest) : null;
+          if (title && pNum) {
+            items.push({
+              title,
+              level,
+              meta: `P${pNum}`,
+              onSelect: () => scrollToPdfPage(pNum),
+            });
+          }
+          if (Array.isArray(node?.items) && node.items.length > 0) {
+            await walk(node.items, level + 1);
+          }
+        }
+      };
+      if (Array.isArray(outline) && outline.length > 0) {
+        await walk(outline, 1);
+      }
+    } catch {}
+    if (activePdfDoc !== pdfDoc) return;
+
+    if (items.length === 0) {
+      const activePage = getCurrentPdfPage();
+      const total = Number(pdfDoc.numPages || 0);
+      const slides = state.currentKind === 'ppt' ? state.pptPayload?.slides || [] : [];
+      for (let i = 1; i <= total; i++) {
+        const sTitle = slides[i - 1]?.title;
+        items.push({
+          title: sTitle ? `${i}. ${sTitle}` : `第 ${i} 页`,
+          level: 1,
+          meta: sTitle ? `P${i}` : undefined,
+          active: i === activePage,
+          onSelect: () => scrollToPdfPage(i),
+        });
+      }
+    }
+    renderOutlineItemsList(items, '暂无可识别目录');
+    return;
+  }
+
+  if (state.currentKind === 'ppt') {
+    elOutlineTitle.textContent = '幻灯片目录';
+    const slides = state.pptPayload?.slides || [];
+    const items: OutlineItem[] = slides.map((s: any, idx: number) => ({
+      title: `${s.index}. ${s.title}`,
+      level: 1,
+      active: idx === state.pptSlideIdx,
+      onSelect: () => {
+        state.pptSlideIdx = idx;
+        renderCurrentSlide();
+        if (state.pptEngine === 'outline') {
+          const cards = elPptOutlineMode.querySelectorAll('.ppt-outline-card');
+          (cards[idx] as HTMLElement | undefined)?.scrollIntoView({
+            behavior: 'smooth',
+            block: 'start',
+          });
+        }
+      },
+    }));
+    renderOutlineItemsList(items, '暂无幻灯片');
+    return;
+  }
+
+  if (state.currentKind === 'excel') {
+    elOutlineTitle.textContent = '工作表列表';
+    const active = state.excelPayload?.activeSheet || '';
+    const sheets: string[] = state.excelPayload?.sheetNames || [];
+    const items: OutlineItem[] = sheets.map((name) => ({
+      title: name,
+      level: 1,
+      active: name === active,
+      onSelect: () => {
+        state.excelFilter = '';
+        elSearchInput.value = '';
+        elSearchHint.textContent = '';
+        if (state.currentPath) {
+          void loadLocalFile(state.currentPath, name);
+        } else if (state.uploadedFile) {
+          void loadUploadedExcelSheet(name, 0, false);
+        }
+        toggleOutlineDrawer(false);
+      },
+    }));
+    renderOutlineItemsList(items, '暂无工作表');
+    return;
+  }
+
+  elOutlineTitle.textContent = '文档目录';
+  const container =
+    state.wordEngine === 'reading' ? elWordReading : elWordDocxContainer;
+  const items = extractWordOutlineItems(container, state.wordEngine === 'reading' ? 'reading' : 'docx');
+  renderOutlineItemsList(items, '未检测到标题结构');
+}
+
+// Reading Progress Persistence
+function saveCurrentReadingProgress(): void {
+  if (!featureSettings.rememberProgress || !state.currentPath || !state.currentKind) {
+    return;
+  }
+  if (isActivePdfMode()) {
+    saveReadingProgress(state.currentPath, {
+      pdfScrollTop: Math.round(elPdfView.scrollTop),
+      pdfPage: getCurrentPdfPage(),
+    });
+  } else if (state.currentKind === 'word') {
+    saveReadingProgress(state.currentPath, {
+      wordScrollTop: Math.round(elWordView.scrollTop),
+    });
+  } else if (state.currentKind === 'ppt') {
+    saveReadingProgress(state.currentPath, {
+      pptSlideIdx: state.pptSlideIdx,
+    });
+  } else if (state.currentKind === 'excel') {
+    const excelScrollWrap = $('excel-grid-wrap');
+    saveReadingProgress(state.currentPath, {
+      excelSheet: state.excelPayload?.activeSheet || undefined,
+      excelScrollTop: Math.round(excelScrollWrap.scrollTop),
+    });
+  }
+}
+
+function scheduleProgressSave(): void {
+  if (!featureSettings.rememberProgress || !state.currentPath) return;
+  if (progressSaveTimer !== null) return;
+  progressSaveTimer = window.setTimeout(() => {
+    progressSaveTimer = null;
+    saveCurrentReadingProgress();
+  }, 400);
+}
+
+elWordView.addEventListener('scroll', scheduleProgressSave, { passive: true });
+elPdfView.addEventListener('scroll', scheduleProgressSave, { passive: true });
+$('excel-grid-wrap').addEventListener('scroll', scheduleProgressSave, { passive: true });
+elStage.addEventListener(
+  'scroll',
+  () => {
+    hideSelectionToolbar();
+    hideContextMenu();
+  },
+  { capture: true, passive: true },
+);
+window.addEventListener('resize', () => {
+  hideContextMenu();
+  hideSelectionToolbar();
+});
+window.addEventListener('blur', () => {
+  hideContextMenu();
 });
 
 async function bootstrap(): Promise<void> {
@@ -3595,8 +4793,14 @@ async function bootstrap(): Promise<void> {
   void refreshWorkspaceFiles();
 }
 
-window.addEventListener('pagehide', stopPolling);
-window.addEventListener('beforeunload', stopPolling);
+window.addEventListener('pagehide', () => {
+  saveCurrentReadingProgress();
+  stopPolling();
+});
+window.addEventListener('beforeunload', () => {
+  saveCurrentReadingProgress();
+  stopPolling();
+});
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     stopPolling();
