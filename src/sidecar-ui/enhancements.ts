@@ -79,6 +79,110 @@ export const AI_QUICK_PRESETS = [
   },
 ] as const;
 
+export type UiStateKey = 'features' | 'progress' | 'prefs';
+type RemoteStateSaver = (key: UiStateKey, value: Record<string, unknown>) => void;
+let remoteStateSaver: RemoteStateSaver | null = null;
+
+/** Registers a write-through saver so state survives Sidecar port / origin changes. */
+export function setRemoteStateSaver(fn: RemoteStateSaver | null): void {
+  remoteStateSaver = fn;
+}
+
+export function notifyRemoteState(
+  key: UiStateKey,
+  value: Record<string, unknown>,
+): void {
+  if (!remoteStateSaver) return;
+  try {
+    remoteStateSaver(key, value);
+  } catch {}
+}
+
+function isPlainObject(v: unknown): v is Record<string, any> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function readLocalJsonObject(storageKey: string): Record<string, any> {
+  try {
+    const raw = window.localStorage.getItem(storageKey);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return isPlainObject(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalJson(storageKey: string, value: unknown): void {
+  try {
+    window.localStorage.setItem(storageKey, JSON.stringify(value));
+  } catch {}
+}
+
+function trimProgressMap(map: Record<string, ReadingProgressEntry>): void {
+  const keys = Object.keys(map);
+  if (keys.length <= MAX_PROGRESS_ENTRIES) return;
+  keys.sort((a, b) => (map[b]?.updatedAt || 0) - (map[a]?.updatedAt || 0));
+  for (const staleKey of keys.slice(MAX_PROGRESS_ENTRIES)) {
+    delete map[staleKey];
+  }
+}
+
+/**
+ * Merges server-persisted UI state into localStorage (server wins for settings,
+ * newest-entry wins for reading progress). Returns keys whose merged value
+ * differs from the server copy and should be pushed back.
+ */
+export function mergeServerUiState(
+  remote: unknown,
+  prefsStorageKey: string,
+): UiStateKey[] {
+  const server = isPlainObject(remote) ? remote : {};
+  const toPush: UiStateKey[] = [];
+  const pairs: Array<[UiStateKey, string]> = [
+    ['features', FEATURES_STORAGE_KEY],
+    ['prefs', prefsStorageKey],
+  ];
+  for (const [key, storageKey] of pairs) {
+    const srv = isPlainObject(server[key]) ? server[key] : {};
+    const merged = { ...readLocalJsonObject(storageKey), ...srv };
+    writeLocalJson(storageKey, merged);
+    if (JSON.stringify(merged) !== JSON.stringify(srv)) toPush.push(key);
+  }
+
+  const srvProgress = isPlainObject(server.progress) ? server.progress : {};
+  const mergedProgress: Record<string, ReadingProgressEntry> = {};
+  for (const [k, v] of Object.entries(srvProgress)) {
+    if (isPlainObject(v)) mergedProgress[k] = v as ReadingProgressEntry;
+  }
+  for (const [k, v] of Object.entries(readLocalJsonObject(PROGRESS_STORAGE_KEY))) {
+    if (!isPlainObject(v)) continue;
+    const prev = mergedProgress[k];
+    if (!prev || (Number(v.updatedAt) || 0) > (Number(prev.updatedAt) || 0)) {
+      mergedProgress[k] = v as ReadingProgressEntry;
+    }
+  }
+  trimProgressMap(mergedProgress);
+  writeLocalJson(PROGRESS_STORAGE_KEY, mergedProgress);
+  if (JSON.stringify(mergedProgress) !== JSON.stringify(srvProgress)) {
+    toPush.push('progress');
+  }
+  return toPush;
+}
+
+export function readLocalUiState(
+  key: UiStateKey,
+  prefsStorageKey: string,
+): Record<string, unknown> {
+  const storageKey =
+    key === 'features'
+      ? FEATURES_STORAGE_KEY
+      : key === 'progress'
+        ? PROGRESS_STORAGE_KEY
+        : prefsStorageKey;
+  return readLocalJsonObject(storageKey);
+}
+
 export function loadFeatureSettings(): FeatureSettings {
   try {
     const raw = window.localStorage.getItem(FEATURES_STORAGE_KEY);
@@ -102,9 +206,8 @@ export function saveFeatureSettings(
   patch: Partial<FeatureSettings>,
 ): FeatureSettings {
   const merged: FeatureSettings = { ...loadFeatureSettings(), ...patch };
-  try {
-    window.localStorage.setItem(FEATURES_STORAGE_KEY, JSON.stringify(merged));
-  } catch {}
+  writeLocalJson(FEATURES_STORAGE_KEY, merged);
+  notifyRemoteState('features', { ...merged });
   return merged;
 }
 
@@ -153,20 +256,20 @@ export function saveReadingProgress(
       ...patch,
       updatedAt: Date.now(),
     };
-    const keys = Object.keys(map);
-    if (keys.length > MAX_PROGRESS_ENTRIES) {
-      keys.sort((a, b) => (map[b]?.updatedAt || 0) - (map[a]?.updatedAt || 0));
-      for (const staleKey of keys.slice(MAX_PROGRESS_ENTRIES)) {
-        delete map[staleKey];
-      }
-    }
-    window.localStorage.setItem(PROGRESS_STORAGE_KEY, JSON.stringify(map));
+    trimProgressMap(map);
+    writeLocalJson(PROGRESS_STORAGE_KEY, map);
+    notifyRemoteState('progress', map as Record<string, unknown>);
   } catch {}
 }
 
 export function pathToFileUri(filePath: string): string {
   const slashPath = String(filePath || '').trim().replace(/\\/g, '/');
   if (!slashPath) return 'file:///';
+  // UNC share: \\server\share\a.docx -> file://server/share/a.docx
+  const uncM = slashPath.match(/^\/\/([^/]+)\/(.*)$/);
+  if (uncM) {
+    return `file://${uncM[1]}/${uncM[2].split('/').map(encodeURIComponent).join('/')}`;
+  }
   const parts = slashPath.split('/');
   const encodedParts = parts.map((seg, idx) => {
     if (idx === 0 && /^[a-zA-Z]:$/.test(seg)) return seg;
@@ -223,7 +326,7 @@ export async function submitArtifactComment(params: {
   sheet?: string;
   slide?: number;
   copyFn: (text: string) => Promise<boolean>;
-}): Promise<'host' | 'clipboard' | 'failed'> {
+}): Promise<'host' | 'host+clipboard' | 'clipboard' | 'failed'> {
   const rawSel = String(params.selection || '').trim();
   const trimmedSel =
     rawSel.length > MAX_SELECTION_COMMENT_CHARS
@@ -242,12 +345,15 @@ export async function submitArtifactComment(params: {
       })
     : undefined;
 
-  const sidecarUi = (window as any)?.sidecar?.ui;
+  const sidecarApi = (window as any)?.sidecar;
+  const sidecarUi = sidecarApi?.ui;
+  const fallbackText = `${params.comment}\n\n${formatCitationText(trimmedSel, pageTitle, params.filePath)}`;
   if (
     typeof window !== 'undefined' &&
     window.parent !== window &&
     typeof sidecarUi?.addArtifactComment === 'function'
   ) {
+    let posted = false;
     try {
       sidecarUi.addArtifactComment({
         id: `ov-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -257,20 +363,116 @@ export async function submitArtifactComment(params: {
         comment: params.comment,
         ...(sidecarViewLink ? { sidecarViewLink } : {}),
       });
-      return 'host';
+      posted = true;
     } catch {}
+    if (posted) {
+      // Fire-and-forget postMessage: without a bound conversation (e.g. full-page
+      // sidebar view) the host may silently drop it, so also copy as a safety net.
+      if (sidecarApi?.conversationId) return 'host';
+      const copied = await params.copyFn(fallbackText);
+      return copied ? 'host+clipboard' : 'host';
+    }
   }
 
-  const fallbackText = `${params.comment}\n\n${formatCitationText(trimmedSel, pageTitle, params.filePath)}`;
   const copied = await params.copyFn(fallbackText);
   return copied ? 'clipboard' : 'failed';
+}
+
+const submenuOpeners = new WeakMap<HTMLElement, () => void>();
+
+function focusableMenuItems(container: Element): HTMLButtonElement[] {
+  return Array.from(container.children).flatMap((child) => {
+    if (child.matches('button.ctx-item')) return [child as HTMLButtonElement];
+    if (child.classList.contains('ctx-submenu-wrap')) {
+      const b = child.querySelector(':scope > button.ctx-item');
+      return b ? [b as HTMLButtonElement] : [];
+    }
+    return [];
+  }).filter((b) => !b.disabled);
+}
+
+function handleMenuKeydown(
+  menuEl: HTMLElement,
+  e: KeyboardEvent,
+  onClose: () => void,
+): void {
+  if (e.key === 'Tab') {
+    e.preventDefault();
+    onClose();
+    return;
+  }
+  const active = document.activeElement as HTMLElement | null;
+  if (!active || !menuEl.contains(active)) return;
+  const container = (active.closest('.ctx-submenu') as HTMLElement | null) || menuEl;
+  const items = focusableMenuItems(container);
+  const idx = items.indexOf(active as HTMLButtonElement);
+  const focusAt = (i: number) => {
+    if (items.length === 0) return;
+    items[(i + items.length) % items.length].focus({ preventScroll: false });
+  };
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    focusAt(idx + 1);
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    focusAt(idx < 0 ? items.length - 1 : idx - 1);
+  } else if (e.key === 'Home') {
+    e.preventDefault();
+    focusAt(0);
+  } else if (e.key === 'End') {
+    e.preventDefault();
+    focusAt(items.length - 1);
+  } else if (e.key === 'ArrowRight' && active.getAttribute('aria-haspopup')) {
+    e.preventDefault();
+    submenuOpeners.get(active)?.();
+    const sub = active.parentElement?.querySelector('.ctx-submenu');
+    if (sub) focusableMenuItems(sub)[0]?.focus();
+  } else if (e.key === 'ArrowLeft' && container !== menuEl) {
+    e.preventDefault();
+    container.classList.add('hidden');
+    (container.parentElement?.querySelector(':scope > button.ctx-item') as HTMLElement | null)?.focus();
+  }
+}
+
+/** True when (x, y) lies on the current text selection, so right-clicks elsewhere ignore stale selections. */
+export function isPointInsideSelection(x: number, y: number, pad = 8): boolean {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return false;
+  for (let i = 0; i < sel.rangeCount; i++) {
+    const rects = sel.getRangeAt(i).getClientRects();
+    for (let j = 0; j < rects.length; j++) {
+      const r = rects[j];
+      if (
+        x >= r.left - pad &&
+        x <= r.right + pad &&
+        y >= r.top - pad &&
+        y <= r.bottom + pad
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function buildMenuItemsDom(
   container: HTMLElement,
   items: ContextMenuItem[],
   onClose: () => void,
+  rootMenuEl: HTMLElement,
 ): void {
+  const clearOtherFocus = (selfBtn: HTMLElement) => {
+    const active = document.activeElement as HTMLElement | null;
+    if (
+      active &&
+      active !== selfBtn &&
+      active.matches('button.ctx-item') &&
+      rootMenuEl.contains(active)
+    ) {
+      rootMenuEl.focus({ preventScroll: true });
+    }
+  };
+
   for (const item of items) {
     if (item.type === 'divider') {
       const div = document.createElement('div');
@@ -302,7 +504,7 @@ function buildMenuItemsDom(
       const sub = document.createElement('div');
       sub.className = 'ctx-submenu hidden';
       sub.setAttribute('role', 'menu');
-      buildMenuItemsDom(sub, item.children || [], onClose);
+      buildMenuItemsDom(sub, item.children || [], onClose, rootMenuEl);
 
       let hideTimer: number | null = null;
       const openSub = () => {
@@ -340,8 +542,12 @@ function buildMenuItemsDom(
         }, 140);
       };
 
-      wrap.addEventListener('mouseenter', openSub);
+      wrap.addEventListener('mouseenter', () => {
+        clearOtherFocus(btn);
+        openSub();
+      });
       wrap.addEventListener('mouseleave', scheduleHide);
+      submenuOpeners.set(btn, openSub);
       btn.addEventListener('click', (e) => {
         e.preventDefault();
         if (sub.classList.contains('hidden')) openSub();
@@ -373,6 +579,7 @@ function buildMenuItemsDom(
     }
 
     if (!item.disabled && item.onClick) {
+      btn.addEventListener('mouseenter', () => clearOtherFocus(btn));
       btn.addEventListener('click', () => {
         onClose();
         item.onClick?.();
@@ -390,7 +597,7 @@ export function renderContextMenu(
   onClose: () => void,
 ): void {
   menuEl.innerHTML = '';
-  buildMenuItemsDom(menuEl, items, onClose);
+  buildMenuItemsDom(menuEl, items, onClose, menuEl);
 
   const footer = document.createElement('div');
   footer.className = 'ctx-footer-hint';
@@ -412,6 +619,10 @@ export function renderContextMenu(
   const top = Math.max(8, Math.min(clientY, maxY));
   menuEl.style.left = `${Math.round(left)}px`;
   menuEl.style.top = `${Math.round(top)}px`;
+
+  menuEl.tabIndex = -1;
+  menuEl.onkeydown = (e) => handleMenuKeydown(menuEl, e, onClose);
+  menuEl.focus({ preventScroll: true });
 }
 
 const HEADING_NUM_RE =

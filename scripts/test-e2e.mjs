@@ -623,6 +623,51 @@ async function run() {
       assert.ok(loopbackUiHtml.includes(`id="${reqId}"`), `UI HTML must include #${reqId}`);
     }
 
+    // Durable UI state (survives dynamic Sidecar port / localStorage origin changes)
+    const unauthUiState = await fetch(`${baseUrl}/api/ui-state`);
+    assert.equal(unauthUiState.status, 401, '/api/ui-state must enforce Sidecar token');
+    const uiState0 = await fetch(`${baseUrl}/api/ui-state`, { headers }).then((r) => r.json());
+    assert.ok(uiState0.state && typeof uiState0.state === 'object');
+    const postUiState = (body) =>
+      fetch(`${baseUrl}/api/ui-state`, {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    assert.equal((await postUiState({ key: 'features', value: { customContextMenu: false } })).status, 200);
+    assert.equal((await postUiState({ key: 'progress', value: { 'c:\\a.docx': { wordScrollTop: 120, updatedAt: 1 } } })).status, 200);
+    assert.equal((await postUiState({ key: 'evil', value: { x: 1 } })).status, 400, 'Unknown ui-state key must be rejected');
+    assert.equal((await postUiState({ key: 'prefs', value: [1, 2] })).status, 400, 'Non-object ui-state value must be rejected');
+    assert.equal((await postUiState({ key: 'prefs', value: { big: 'x'.repeat(300 * 1024) } })).status, 400, 'Oversized ui-state must be rejected');
+    const uiState1 = await fetch(`${baseUrl}/api/ui-state`, { headers }).then((r) => r.json());
+    assert.equal(uiState1.state.features.customContextMenu, false);
+    assert.equal(uiState1.state.progress['c:\\a.docx'].wordScrollTop, 120);
+    assert.equal(uiState1.state.evil, undefined);
+    // Batched patch write & atomic validation
+    assert.equal(
+      (await postUiState({
+        patch: {
+          features: { selectionToolbar: false },
+          prefs: { wordEngine: 'pdf' },
+        },
+      })).status,
+      200,
+    );
+    assert.equal(
+      (await postUiState({
+        patch: {
+          features: { customContextMenu: true },
+          evil: { x: 1 },
+        },
+      })).status,
+      400,
+      'Patch containing unknown key must fail atomically with 400',
+    );
+    const uiState2 = await fetch(`${baseUrl}/api/ui-state`, { headers }).then((r) => r.json());
+    assert.equal(uiState2.state.features.selectionToolbar, false);
+    assert.equal(uiState2.state.prefs.wordEngine, 'pdf');
+    assert.equal(uiState2.state.evil, undefined);
+
     // Update-check & allowlisted open-release verification
     const unauthUpdate = await fetch(`${baseUrl}/api/update-check`);
     assert.equal(unauthUpdate.status, 401, '/api/update-check must enforce Sidecar token');

@@ -1356,8 +1356,21 @@ mark.doc-hit.doc-hit-active {
   cursor: pointer;
 }
 
-.ctx-item:hover:not(.disabled) {
+.ctx-menu:focus {
+  outline: none;
+}
+
+.ctx-item:hover:not(.disabled),
+.ctx-item:focus-visible {
   background: var(--bg-ter);
+}
+
+.ctx-item:focus {
+  outline: none;
+}
+
+.ctx-item:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--border);
 }
 
 .ctx-item.disabled {

@@ -7,13 +7,19 @@ import {
   buildSidecarViewLink,
   extractWordOutlineItems,
   formatCitationText,
+  isPointInsideSelection,
   loadFeatureSettings,
   loadReadingProgress,
+  mergeServerUiState,
+  notifyRemoteState,
+  readLocalUiState,
   renderContextMenu,
   saveFeatureSettings,
   saveReadingProgress,
+  setRemoteStateSaver,
   submitArtifactComment,
   syncHostTabTitle,
+  UiStateKey,
 } from './enhancements.js';
 
 interface PdfEngine {
@@ -86,10 +92,11 @@ function loadPrefs(): ViewerPrefs {
 }
 
 function savePrefs(patch: Partial<ViewerPrefs>): void {
+  const merged = { ...loadPrefs(), ...patch };
   try {
-    const merged = { ...loadPrefs(), ...patch };
     window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(merged));
   } catch {}
+  notifyRemoteState('prefs', { ...merged });
 }
 
 function readBootConfig(): OfficeBootConfig {
@@ -830,6 +837,7 @@ function returnHome(): void {
   hideActiveBanner();
   hideContextMenu();
   hideSelectionToolbar();
+  closeCommentModal();
   toggleOutlineDrawer(false);
   if (focusMode) setFocusMode(false);
   elMoreMenu.classList.add('hidden');
@@ -2845,6 +2853,7 @@ async function loadLocalFile(
   hideSelectionToolbar();
 
   if (!sameFile) {
+    closeCommentModal();
     destroyPdfViewer();
     const latestPrefs = loadPrefs();
     state.wordEngine = latestPrefs.wordEngine || 'docx';
@@ -3154,6 +3163,7 @@ async function handleUploadedFile(file: File): Promise<void> {
   hideActiveBanner();
   hideContextMenu();
   hideSelectionToolbar();
+  closeCommentModal();
   elLoadingText.textContent = `正在读取 ${file.name}…`;
   showView('loading');
   elWordDocxContainer.innerHTML = '';
@@ -3674,6 +3684,10 @@ document.addEventListener('keydown', (e) => {
       closeCommentModal();
       return;
     }
+    if (!elSelToolbar.classList.contains('hidden')) {
+      hideSelectionToolbar();
+      return;
+    }
     if (!elOutlineDrawer.classList.contains('hidden')) {
       toggleOutlineDrawer(false);
       return;
@@ -3697,6 +3711,8 @@ document.addEventListener('keydown', (e) => {
   }
 
   const keyTarget = e.target as HTMLElement | null;
+  // Arrow / Home / End keys belong to the open context menu (keyboard navigation)
+  if (!elCtxMenu.classList.contains('hidden')) return;
   const isEditable = Boolean(
     keyTarget &&
       (keyTarget.tagName === 'INPUT' ||
@@ -3923,6 +3939,8 @@ async function sendCommentToHost(
   });
   if (result === 'host') {
     showToast('已挂入反重力对话输入框');
+  } else if (result === 'host+clipboard') {
+    showToast('已发送到对话；若输入框未出现，可直接粘贴（已复制）');
   } else if (result === 'clipboard') {
     showToast('已复制批注引用，粘贴到对话即可使用');
   } else {
@@ -4050,6 +4068,12 @@ document.addEventListener('mousedown', (e) => {
 elSelToolbar.addEventListener('mousedown', (e) => {
   // Keep browser text selection alive when clicking toolbar buttons
   e.preventDefault();
+});
+
+document.addEventListener('selectionchange', () => {
+  if (elSelToolbar.classList.contains('hidden')) return;
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.toString().trim()) hideSelectionToolbar();
 });
 
 $('btn-sel-comment').addEventListener('click', () => {
@@ -4180,7 +4204,26 @@ elStage.addEventListener('contextmenu', (e) => {
   hideSelectionToolbar();
 
   const items: ContextMenuItem[] = [];
-  const selCtx = getActiveSelectionContext();
+  const isKeyboardCtx = e.clientX === 0 && e.clientY === 0;
+  // Only treat as a selection menu when the click lands on the selection itself
+  // (or via Shift+F10 / Menu key), so a stale selection elsewhere never hijacks
+  // Excel cell / PPT / PDF menus.
+  const selCtx =
+    isKeyboardCtx || isPointInsideSelection(e.clientX, e.clientY)
+      ? getActiveSelectionContext()
+      : null;
+  let menuX = e.clientX;
+  let menuY = e.clientY;
+  if (isKeyboardCtx) {
+    if (selCtx) {
+      menuX = selCtx.rect.left;
+      menuY = selCtx.rect.bottom + 4;
+    } else if (target) {
+      const r = target.getBoundingClientRect();
+      menuX = r.left + 12;
+      menuY = r.top + 12;
+    }
+  }
 
   // Case A: Non-empty text selection
   if (selCtx) {
@@ -4268,7 +4311,7 @@ elStage.addEventListener('contextmenu', (e) => {
         },
       },
     );
-    renderContextMenu(elCtxMenu, items, e.clientX, e.clientY, hideContextMenu);
+    renderContextMenu(elCtxMenu, items, menuX, menuY, hideContextMenu);
     return;
   }
 
@@ -4413,7 +4456,7 @@ elStage.addEventListener('contextmenu', (e) => {
 
     const common = buildCommonDocMenuItems();
     if (common.length > 0) items.push({ type: 'divider' }, ...common);
-    renderContextMenu(elCtxMenu, items, e.clientX, e.clientY, hideContextMenu);
+    renderContextMenu(elCtxMenu, items, menuX, menuY, hideContextMenu);
     return;
   }
 
@@ -4500,7 +4543,7 @@ elStage.addEventListener('contextmenu', (e) => {
     );
     const common = buildCommonDocMenuItems();
     if (common.length > 0) items.push({ type: 'divider' }, ...common);
-    renderContextMenu(elCtxMenu, items, e.clientX, e.clientY, hideContextMenu);
+    renderContextMenu(elCtxMenu, items, menuX, menuY, hideContextMenu);
     return;
   }
 
@@ -4565,7 +4608,7 @@ elStage.addEventListener('contextmenu', (e) => {
   }
   const common = buildCommonDocMenuItems();
   if (common.length > 0) items.push({ type: 'divider' }, ...common);
-  renderContextMenu(elCtxMenu, items, e.clientX, e.clientY, hideContextMenu);
+  renderContextMenu(elCtxMenu, items, menuX, menuY, hideContextMenu);
 });
 
 // Collapsible Outline / TOC Drawer
@@ -4623,6 +4666,9 @@ function renderOutlineItemsList(items: OutlineItem[], emptyMsg: string): void {
     });
     elOutlineBody.appendChild(btn);
   }
+  (elOutlineBody.querySelector('.outline-item.active') as HTMLElement | null)?.scrollIntoView({
+    block: 'nearest',
+  });
 }
 
 async function resolvePdfBookmarkPage(pdfDoc: any, dest: any): Promise<number | null> {
@@ -4822,7 +4868,64 @@ window.addEventListener('blur', () => {
   hideContextMenu();
 });
 
+// Durable UI state: write-through to the Sidecar server because the host assigns a
+// dynamic port, and origin-scoped localStorage is lost on every Antigravity restart.
+const pendingRemoteState = new Map<UiStateKey, Record<string, unknown>>();
+let remoteStateTimer: number | null = null;
+
+function flushRemoteState(keepalive = false): void {
+  if (remoteStateTimer !== null) {
+    window.clearTimeout(remoteStateTimer);
+    remoteStateTimer = null;
+  }
+  if (pendingRemoteState.size === 0) return;
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (state.token) headers['X-Sidecar-Token'] = state.token;
+  const patch: Record<string, Record<string, unknown>> = {};
+  for (const [key, value] of pendingRemoteState) {
+    patch[key] = value;
+  }
+  pendingRemoteState.clear();
+  void fetch(withToken('/api/ui-state'), {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ patch }),
+    keepalive,
+  }).catch(() => {});
+}
+
+function queueRemoteState(key: UiStateKey, value: Record<string, unknown>): void {
+  pendingRemoteState.set(key, value);
+  if (remoteStateTimer === null) {
+    remoteStateTimer = window.setTimeout(() => flushRemoteState(false), 600);
+  }
+}
+
+async function hydrateUiStateFromServer(): Promise<void> {
+  try {
+    const data = await apiFetch('/api/ui-state', { timeoutMs: 2500, retries: 0 });
+    const toPush = mergeServerUiState(data?.state, PREFS_STORAGE_KEY);
+    featureSettings = loadFeatureSettings();
+    syncFeatureToggleButtons();
+    if (!state.currentKind) {
+      const prefs = loadPrefs();
+      state.wordEngine = prefs.wordEngine || state.wordEngine;
+      state.pptEngine = prefs.pptEngine || state.pptEngine;
+      state.excelFreezeHeader = prefs.excelFreezeHeader !== false;
+      updateWordEngineButtons();
+      updatePptEngineButtons();
+    }
+    // Only enable write-through after a successful read, so a partial local
+    // copy can never clobber the full server-side state.
+    setRemoteStateSaver(queueRemoteState);
+    for (const key of toPush) {
+      queueRemoteState(key, readLocalUiState(key, PREFS_STORAGE_KEY));
+    }
+  } catch {}
+}
+
 async function bootstrap(): Promise<void> {
+  await hydrateUiStateFromServer();
   window.setTimeout(() => {
     void runUpdateCheck(false);
   }, 1500);
@@ -4854,14 +4957,18 @@ async function bootstrap(): Promise<void> {
 
 window.addEventListener('pagehide', () => {
   saveCurrentReadingProgress();
+  flushRemoteState(true);
   stopPolling();
 });
 window.addEventListener('beforeunload', () => {
   saveCurrentReadingProgress();
+  flushRemoteState(true);
   stopPolling();
 });
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
+    saveCurrentReadingProgress();
+    flushRemoteState(true);
     stopPolling();
   } else {
     stopPolling();

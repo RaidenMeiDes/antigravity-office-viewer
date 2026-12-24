@@ -913,6 +913,68 @@ export interface ActiveFileInfo {
 }
 
 /**
+ * Persists Sidecar UI state (feature toggles, view prefs, reading progress) on disk.
+ * The host assigns a dynamic Sidecar port, so origin-scoped localStorage alone is
+ * wiped whenever Antigravity restarts; this store makes that state durable.
+ */
+export const UI_STATE_KEYS = ['features', 'progress', 'prefs'] as const;
+const MAX_UI_STATE_VALUE_BYTES = 256 * 1024;
+
+export class UiStateStore {
+  readonly filePath: string;
+
+  constructor(dataDir: string) {
+    fs.mkdirSync(dataDir, { recursive: true });
+    this.filePath = path.join(dataDir, 'ui_state.json');
+  }
+
+  getAll(): Record<string, unknown> {
+    try {
+      if (!fs.existsSync(this.filePath)) return {};
+      const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf-8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+      const out: Record<string, unknown> = {};
+      for (const key of UI_STATE_KEYS) {
+        const v = parsed[key];
+        if (v && typeof v === 'object' && !Array.isArray(v)) out[key] = v;
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  set(key: string, value: unknown): boolean {
+    return this.setPatch({ [key]: value });
+  }
+
+  setPatch(patch: unknown): boolean {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return false;
+    const entries = Object.entries(patch as Record<string, unknown>);
+    if (entries.length === 0) return false;
+    const validated: Array<[string, Record<string, unknown>]> = [];
+    for (const [key, value] of entries) {
+      if (!(UI_STATE_KEYS as readonly string[]).includes(key)) return false;
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+      let serialized: string;
+      try {
+        serialized = JSON.stringify(value);
+      } catch {
+        return false;
+      }
+      if (Buffer.byteLength(serialized, 'utf-8') > MAX_UI_STATE_VALUE_BYTES) return false;
+      validated.push([key, JSON.parse(serialized)]);
+    }
+    const all = this.getAll();
+    for (const [key, val] of validated) {
+      all[key] = val;
+    }
+    atomicWriteFileSync(this.filePath, JSON.stringify(all));
+    return true;
+  }
+}
+
+/**
  * Persists the most recently referenced Office file so query-less Sidecar opens still know what to show.
  */
 export class ActiveFileStore {

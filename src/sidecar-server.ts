@@ -11,6 +11,7 @@ import {
   PinnedFoldersStore,
   RecentFilesStore,
   SUPPORTED_EXTENSIONS,
+  UiStateStore,
   assertFileSizeLimit,
   cleanupStaleUploads,
   convertDocToDocx,
@@ -314,6 +315,7 @@ async function main(): Promise<void> {
   const recentStore = new RecentFilesStore(dataDir);
   const folderStore = new PinnedFoldersStore(dataDir);
   const activeStore = new ActiveFileStore(dataDir);
+  const uiStateStore = new UiStateStore(dataDir);
   const updateChecker = new UpdateChecker(dataDir, SERVER_VERSION);
   const pdfWorker = new WordPdfWorker();
   const pptPdfWorker = new PptPdfWorker();
@@ -708,6 +710,25 @@ async function main(): Promise<void> {
       // All /api/* routes require Sidecar token when configured
       if (pathname.startsWith('/api/') && !isAuthorized(req, urlObj)) {
         sendJson(res, 401, { error: 'unauthorized' });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/ui-state') {
+        sendJson(res, 200, { state: uiStateStore.getAll() });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/ui-state') {
+        const body = await readJsonBody(req);
+        const ok =
+          body && typeof body === 'object' && 'patch' in body
+            ? uiStateStore.setPatch(body.patch)
+            : uiStateStore.set(String(body?.key || ''), body?.value);
+        if (!ok) {
+          sendJson(res, 400, { error: 'invalid_ui_state' });
+          return;
+        }
+        sendJson(res, 200, { ok: true });
         return;
       }
 
